@@ -14,13 +14,15 @@ import customtkinter as ctk
 from PIL import Image, ImageDraw
 
 import backend as B
+import content as C
+import intro
 
 try:
     import logo_data                         # embedded Supersonic logo + icon (works inside the .exe too)
 except ImportError:                          # pragma: no cover - falls back to a drawn logo
     logo_data = None
 
-VERSION = "2.5.0"
+VERSION = "2.7.0"
 ctk.set_appearance_mode("Dark")
 ASSETS = Path(__file__).parent / "assets"   # optional overrides: logo.png, icon.png, agent.png
 
@@ -1275,6 +1277,8 @@ class AddonsPage(Page):
             v = label(rows, "-", 11, anchor="w")
             v.grid(row=n, column=1, sticky="w", padx=(36, 0), pady=2)
             self.info_rows[key] = v
+        button(info, "Choose version…", self.choose_version, primary=False, height=30, font=F(12, "bold")).pack(
+            fill="x", padx=14, pady=(10, 0))
         ctk.CTkFrame(info, height=10, fg_color="transparent").pack()
         agent = card(side, width=300, fg_color="#0A1A3A")
         agent.pack(fill="x")
@@ -1452,6 +1456,15 @@ class AddonsPage(Page):
                 self.app.ui(self.fill_info, info)
         self.app.bg(work)
 
+    def choose_version(self):
+        """Install any exact build of the selected addon (older / newer / other Minecraft version)."""
+        name = self.selected
+        if name not in ADDON_MAP:
+            return
+        item = {"source": "modrinth", "id": ADDON_MAP[name][1], "slug": ADDON_MAP[name][1], "title": name, "ptype": "mod"}
+        VersionPicker(self.app, self.app.inst, item,
+                      lambda v: self.app.install_item(item, on_done=lambda: self.select(name), version=v))
+
     def fill_info(self, info):
         self.info_desc.configure(text=info["description"])
         self.info_rows["Version"].configure(text=info["version"])
@@ -1509,6 +1522,8 @@ class ListPage(Page):
         else:
             button(head, "Open Folder", lambda: B.open_path(self.folder()), primary=False, width=130,
                    height=38).pack(side="right")
+            button(head, "⚙  Manage", lambda: self.app.open_manager("resourcepack" if kind == "Resource Packs" else "world"),
+                   width=120, height=38).pack(side="right", padx=8)
             if kind == "Resource Packs":
                 button(head, "＋  Add Pack", self.add_pack, primary=False, width=110, height=38).pack(side="right", padx=8)
                 self.seg = ctk.CTkSegmentedButton(head, values=["Resource Packs", "Shaders"], command=self.on_type,
@@ -1556,7 +1571,9 @@ class ListPage(Page):
             for inst in app.mgr.items:
                 last = time.strftime("%b %d %H:%M", time.localtime(inst.last_played)) if inst.last_played else "never played"
                 sel = inst.name == app.inst.name
-                self.row("🧊", inst.name, f"{inst.mc} • {inst.loader.title()} • {len(inst.addons)} addons • {last}", [
+                lv = f" {inst.loader_version}" if inst.loader_version else ""
+                self.row("🧊", inst.name, f"{inst.mc} • {inst.loader.title()}{lv} • {len(inst.addons)} addons • {last}", [
+                    ("Manage", lambda i=inst: app.open_manager("mod", i), True),
                     ("Select", lambda i=inst: self.select(i), False), ("Backup", lambda i=inst: self.backup(i), False),
                     ("Delete", lambda i=inst: self.delete(i), False)], selected=sel)
         elif self.kind == "Servers":
@@ -1631,17 +1648,11 @@ class ListPage(Page):
             self.app.refresh_all_instances()
 
     def new_instance(self):
-        def create(d):
-            if not d["name"]:
-                return
-            inst = self.app.mgr.create(d["name"], d["mc"], d["loader"])
+        def create(name, mc, loader, lver):
+            inst = self.app.mgr.create(name, mc, loader, lver)
             self.app.cfg.set("selected_instance", inst.name)
             self.app.refresh_all_instances()
-        FormDialog(self.app, "New Instance", [("name", "Name", "entry", "My Instance"),
-                                              ("mc", "Minecraft version", "menu", MC_VERSIONS),
-                                              ("loader", "Mod loader", "menu",
-                                               ["fabric", "forge", "quilt", "neoforge", "vanilla"])],
-                   create, "Create")
+        NewInstanceDialog(self.app, create)
 
     def add_server(self):
         def save(d):
@@ -1717,7 +1728,9 @@ class SettingsPage(Page):
                 ("Theme", "Choose your preferred theme.", "menu", "theme", ["Dark (Default)", "Midnight"], {}),
                 ("Start with Windows", "Launch Supersonic Client on system startup.", "switch", "start_with_windows", None, {}),
                 ("Minimize to System Tray", "Close button will minimize the app to tray.", "switch", "minimize_to_tray", None, {}),
-                ("Confirm Before Exit", "Show confirmation dialog when exiting.", "switch", "confirm_exit", None, {})]),
+                ("Confirm Before Exit", "Show confirmation dialog when exiting.", "switch", "confirm_exit", None, {}),
+                ("Play Intro Video", "Show the intro with the optimizing progress when the app opens.", "switch",
+                 "intro_enabled", None, {})]),
             ("PERFORMANCE SETTINGS", [
                 ("Performance Mode", "Optimize launcher performance.", "menu", "perf_mode",
                  ["Ultra (Recommended)", "Balanced", "Low"], {}),
@@ -1759,6 +1772,8 @@ class SettingsPage(Page):
                  "translation_folder", list(B.TRANSLATION_FOLDERS), dict(width=160)),
                 ("Translation Folder", "Open the folder with translated files.", "button", "Open Folder",
                  self.open_translation, {}),
+                ("Translation Engine", "Download / repair the D3D12 engine files (Retry after a failed download).", "button",
+                 "Download", self.download_engine, {}),
                 ("Translated Cache", "Delete translated shader files (rebuilt automatically).", "button", "Clear",
                  self.clear_translation, {})]),
             ("SUPERSONIC MODS", [
@@ -1839,7 +1854,30 @@ class SettingsPage(Page):
     def open_translation(self):
         tr = self.app.launcher.translation
         tr._prepare_root()
+        tr._write_readme()
+        for sub in ("engine", "cache"):
+            (tr.root / sub).mkdir(exist_ok=True)
         B.open_path(tr.root)
+        if tr.supported() and tr.engine_missing() and not tr.engine_failure():
+            self.app.warm_translation()
+
+    def download_engine(self):
+        tr = self.app.launcher.translation
+        if not tr.supported():
+            return self.app.toast("D3D12 translation is Windows only.", AMBER)
+        self.app.toast("Downloading translation engine...")
+
+        def work():
+            tr.reset_state()
+            tr._prepare_root()
+            tr._write_readme()
+            missing = tr.ensure_engine(lambda s: self.app.ui(self.app.toast, s), force=True)
+            self.app.log("Translation engine ready" if not missing else f"Translation engine failed: {tr.engine_failure()}")
+            self.app.ui(self.app.toast, "✓ Translation engine ready" if not missing else
+                        f"Engine download failed: {(tr.engine_failure() or {}).get('reason', 'unknown')[:120]}",
+                        GREEN if not missing else RED)
+            self.app.ui(self.refresh_status)
+        self.app.bg(work)
 
     def clear_translation(self):
         freed = self.app.launcher.translation.clear()
@@ -1974,6 +2012,522 @@ NAV = [("Dashboard", "home"), ("Modpacks", "cube"), ("Addons", "puzzle"), ("Inst
 BADGES = {"Addons": ("NEW", PURPLE), "Agent (AI)": ("AI", GREEN)}
 
 
+# ----------------------------------------------------------------------------
+# Content manager UI: mods, resource packs, shaders, data packs, worlds - one window
+# ----------------------------------------------------------------------------
+LOADER_LATEST = "Latest (recommended)"
+KIND_ICONS = {"mod": "🧩", "resourcepack": "🖼", "shader": "✨", "datapack": "📦", "world": "🌍"}
+ISSUE_COLORS = {"error": RED, "warn": AMBER, "ok": GREEN}
+
+
+class Dialog(ctk.CTkToplevel):
+    """Small modal-ish window base: dark panel, transient to the app."""
+
+    def __init__(self, app, title, size):
+        super().__init__(app)
+        self.app = app
+        self.title(title)
+        self.configure(fg_color=PANEL)
+        self.geometry(size)
+        self.transient(app)
+        self.after(120, self._grab)
+
+    def _grab(self):
+        try:
+            self.grab_set()
+        except Exception:                 # noqa: BLE001 - window may already be closed
+            pass
+
+
+class VersionPicker(Dialog):
+    """Pick ONE exact build of a mod / pack / shader from Modrinth or CurseForge and install it."""
+
+    def __init__(self, app, inst, item, on_pick):
+        super().__init__(app, f"Versions - {item['title']}", "760x560")
+        self.inst, self.item, self.on_pick, self.token = inst, item, on_pick, 0
+        label(self, item["title"], 18, "bold").pack(anchor="w", padx=20, pady=(16, 0))
+        label(self, f"Your instance: Minecraft {inst.mc} - {inst.loader.title()}", 12, color=MUTED).pack(anchor="w", padx=20)
+        bar = ctk.CTkFrame(self, fg_color="transparent")
+        bar.pack(fill="x", padx=20, pady=8)
+        self.any_var = ctk.BooleanVar(value=False)
+        ctk.CTkCheckBox(bar, text="Show builds for every Minecraft version", variable=self.any_var,
+                        command=self.load, font=F(12)).pack(side="left")
+        self.info = label(self, "Loading versions...", 12, color=MUTED)
+        self.info.pack(anchor="w", padx=20)
+        self.host = ctk.CTkScrollableFrame(self, fg_color="transparent")
+        self.host.pack(fill="both", expand=True, padx=14, pady=8)
+        self.load()
+
+    def load(self):
+        self.token += 1
+        tok = self.token
+        self.info.configure(text="Loading versions...", text_color=MUTED)
+        any_mc = self.any_var.get()
+
+        def work():
+            try:
+                versions = self.app.store.versions(self.item, self.inst, any_mc)
+                self.app.ui(self.show, tok, versions, None)
+            except Exception as exc:        # noqa: BLE001
+                self.app.ui(self.show, tok, [], exc)
+        self.app.bg(work)
+
+    def show(self, tok, versions, error):
+        if tok != self.token or not self.winfo_exists():
+            return
+        for w in self.host.winfo_children():
+            w.destroy()
+        if error:
+            return self.info.configure(text=f"Could not load versions: {error}", text_color=RED)
+        self.info.configure(text=f"{len(versions)} builds" if versions else
+                            "No build for this Minecraft version/loader. Tick the box above to see all builds.",
+                            text_color=MUTED if versions else AMBER)
+        for v in versions[:120]:
+            row = card(self.host, height=54, corner_radius=8)
+            row.pack(fill="x", pady=3)
+            col = {"release": GREEN, "beta": AMBER, "alpha": RED}.get(v["type"], MUTED)
+            label(row, v["type"].upper()[:1], 12, "bold", "white", fg_color=col, corner_radius=6, width=26,
+                  height=26).pack(side="left", padx=(10, 8), pady=12)
+            txt = ctk.CTkFrame(row, fg_color="transparent")
+            txt.pack(side="left", fill="x", expand=True)
+            label(txt, str(v["number"])[:48], 13, "bold", anchor="w").pack(anchor="w")
+            mcs = v["mc"]
+            mc_text = ", ".join(mcs[:4]) + (f" +{len(mcs) - 4}" if len(mcs) > 4 else "")
+            label(txt, f"MC {mc_text or '?'}  -  {', '.join(v['loaders']) or 'any loader'}  -  {str(v['date'])[:10]}",
+                  11, color=MUTED, anchor="w").pack(anchor="w")
+            ok = self.inst.mc in mcs
+            button(row, "Install" if ok else "Install anyway", lambda v=v: self.pick(v), primary=ok, width=110,
+                   height=30, font=F(12, "bold")).pack(side="right", padx=10)
+
+    def pick(self, version):
+        self.destroy()
+        self.on_pick(version)
+
+
+class InstanceVersionDialog(Dialog):
+    """Change the loader version of an existing instance (any exact version, or back to the newest)."""
+
+    def __init__(self, app, inst, on_done=None):
+        super().__init__(app, "Loader version", "420x330")
+        self.inst, self.on_done = inst, on_done
+        label(self, inst.name, 18, "bold").pack(anchor="w", padx=20, pady=(16, 0))
+        label(self, f"Minecraft {inst.mc} - {inst.loader.title()}", 12, color=MUTED).pack(anchor="w", padx=20)
+        label(self, "Loader version", 12, color=MUTED).pack(anchor="w", padx=20, pady=(16, 2))
+        self.var = ctk.StringVar(value=inst.loader_version or LOADER_LATEST)
+        self.combo = ctk.CTkComboBox(self, variable=self.var, values=[LOADER_LATEST], height=34)
+        self.combo.pack(fill="x", padx=20)
+        self.note = label(self, "You can also type any version by hand.", 11, color=MUTED, wraplength=370, justify="left")
+        self.note.pack(anchor="w", padx=20, pady=6)
+        button(self, "Apply", self.apply).pack(fill="x", padx=20, pady=(12, 4))
+        self.app.bg(self.load)
+
+    def load(self):
+        try:
+            versions = B.loader_versions(self.inst.loader, self.inst.mc)
+            self.app.ui(self.fill, versions)
+        except Exception as exc:        # noqa: BLE001
+            self.app.ui(self.note.configure, {"text": f"Offline - could not list versions ({exc}). Type one by hand."})
+
+    def fill(self, versions):
+        if self.winfo_exists():
+            self.combo.configure(values=[LOADER_LATEST] + versions[:80])
+
+    def apply(self):
+        chosen = self.var.get().strip()
+        new = "" if chosen in ("", LOADER_LATEST) else chosen
+        if new != self.inst.loader_version:
+            self.app.launcher.invalidate(self.inst)
+            self.inst.loader_version = new
+            self.app.mgr.save()
+            self.app.log(f"{self.inst.name}: loader version set to {new or 'latest'}")
+            self.app.warm_instance()
+        self.destroy()
+        if self.on_done:
+            self.on_done()
+
+
+class NewInstanceDialog(Dialog):
+    """Name + ANY Minecraft version + loader + exact loader version."""
+
+    def __init__(self, app, on_create):
+        super().__init__(app, "New Instance", "430x520")
+        self.on_create, self.token = on_create, 0
+        label(self, "Name", 12, color=MUTED).pack(anchor="w", padx=20, pady=(16, 2))
+        self.name = ctk.CTkEntry(self, height=34)
+        self.name.insert(0, "My Instance")
+        self.name.pack(fill="x", padx=20)
+        label(self, "Minecraft version (pick or type any)", 12, color=MUTED).pack(anchor="w", padx=20, pady=(14, 2))
+        self.mc = ctk.StringVar(value=MC_VERSIONS[0])
+        self.mc_box = ctk.CTkComboBox(self, variable=self.mc, values=MC_VERSIONS, height=34, command=lambda v: self.reload())
+        self.mc_box.pack(fill="x", padx=20)
+        self.mc_box.bind("<FocusOut>", lambda e: self.reload())
+        label(self, "Mod loader", 12, color=MUTED).pack(anchor="w", padx=20, pady=(14, 2))
+        self.loader = ctk.StringVar(value="fabric")
+        menu(self, ["fabric", "forge", "quilt", "neoforge", "vanilla"], self.loader, lambda v: self.reload(), width=370).pack(
+            fill="x", padx=20)
+        label(self, "Loader version (pick or type any)", 12, color=MUTED).pack(anchor="w", padx=20, pady=(14, 2))
+        self.lver = ctk.StringVar(value=LOADER_LATEST)
+        self.lver_box = ctk.CTkComboBox(self, variable=self.lver, values=[LOADER_LATEST], height=34)
+        self.lver_box.pack(fill="x", padx=20)
+        self.note = label(self, "", 11, color=MUTED, wraplength=380, justify="left")
+        self.note.pack(anchor="w", padx=20, pady=6)
+        button(self, "Create", self.create).pack(fill="x", padx=20, pady=14)
+        self.app.bg(self.load_minecraft)
+        self.reload()
+
+    def load_minecraft(self):
+        try:
+            ids = B.minecraft_versions()
+            self.app.ui(lambda: self.winfo_exists() and self.mc_box.configure(values=ids[:150]))
+        except Exception:               # noqa: BLE001 - keep the built-in list offline
+            pass
+
+    def reload(self):
+        self.token += 1
+        tok, loader, mc = self.token, self.loader.get(), self.mc.get().strip()
+        self.lver.set(LOADER_LATEST)
+        if loader == "vanilla" or not mc:
+            self.lver_box.configure(values=[LOADER_LATEST], state="disabled" if loader == "vanilla" else "normal")
+            return
+        self.lver_box.configure(state="normal")
+        self.note.configure(text="Loading loader versions...")
+
+        def work():
+            try:
+                versions = B.loader_versions(loader, mc)
+                msg = "" if versions else f"No {loader.title()} build exists for Minecraft {mc}."
+            except Exception as exc:    # noqa: BLE001
+                versions, msg = [], f"Could not list versions ({exc}). Latest will be used."
+            self.app.ui(self.fill, tok, versions, msg)
+        self.app.bg(work)
+
+    def fill(self, tok, versions, msg):
+        if tok == self.token and self.winfo_exists():
+            self.lver_box.configure(values=[LOADER_LATEST] + versions[:80])
+            self.note.configure(text=msg or f"{len(versions)} {self.loader.get().title()} versions available.")
+
+    def create(self):
+        name, mc, loader = self.name.get().strip(), self.mc.get().strip(), self.loader.get()
+        lver = self.lver.get().strip()
+        lver = "" if lver in ("", LOADER_LATEST) or loader == "vanilla" else lver
+        if not name or not mc:
+            return
+        self.destroy()
+        self.on_create(name, mc, loader, lver)
+
+
+class ContentWindow(Dialog):
+    """Everything inside one instance: Mods / Resource Packs / Shaders / Data Packs / Worlds."""
+
+    TABS = [("Mods", "mod"), ("Resource Packs", "resourcepack"), ("Shaders", "shader"),
+            ("Data Packs", "datapack"), ("Worlds", "world")]
+
+    def __init__(self, app, inst, kind="mod"):
+        super().__init__(app, f"Manage - {inst.name}", "1020x740")
+        self.inst, self.kind, self.world = inst, kind, None
+        self.cm = app.content
+        self.updates, self.results, self.token, self.items = {}, None, 0, []
+        self.minsize(900, 600)
+        head = ctk.CTkFrame(self, fg_color="transparent")
+        head.pack(fill="x", padx=20, pady=(14, 4))
+        titles = ctk.CTkFrame(head, fg_color="transparent")
+        titles.pack(side="left")
+        label(titles, inst.name, 22, "bold", anchor="w").pack(anchor="w")
+        self.sub = label(titles, "", 12, color=MUTED, anchor="w")
+        self.sub.pack(anchor="w")
+        button(head, "Loader version", lambda: InstanceVersionDialog(app, inst, self.update_sub), primary=False,
+               width=130, height=34).pack(side="right")
+        self.tabs = TabBar(self, [t for t, _ in self.TABS], self.on_tab)
+        self.tabs.pack(fill="x", padx=14)
+        self.tabs.select(next(t for t, k in self.TABS if k == kind), fire=False)
+        self.bar = ctk.CTkFrame(self, fg_color="transparent")
+        self.bar.pack(fill="x", padx=20, pady=(6, 2))
+        self.build_bar()
+        self.search_row = ctk.CTkFrame(self, fg_color="transparent")
+        self.query = ctk.CTkEntry(self.search_row, placeholder_text="Search Modrinth + CurseForge... (Enter)", height=34)
+        self.query.pack(side="left", fill="x", expand=True)
+        self.query.bind("<Return>", lambda e: self.search_online())
+        self.any_var = ctk.BooleanVar(value=False)
+        ctk.CTkCheckBox(self.search_row, text="Any Minecraft version", variable=self.any_var, font=F(12)).pack(
+            side="left", padx=10)
+        button(self.search_row, "Search", self.search_online, width=90, height=34).pack(side="left")
+        self.host = ctk.CTkScrollableFrame(self, fg_color="transparent")
+        self.host.pack(fill="both", expand=True, padx=14, pady=6)
+        self.status = label(self, "", 12, color=MUTED, anchor="w")
+        self.status.pack(fill="x", padx=20, pady=(0, 10))
+        self.update_sub()
+        self.reload()
+
+    # -- header / toolbar ---------------------------------------------------------
+    def update_sub(self):
+        lv = self.app.launcher.loader_in_use(self.inst)
+        loader = self.inst.loader.title() + (f" {lv}" if lv else "")
+        self.sub.configure(text=f"Minecraft {self.inst.mc}  -  {loader}")
+
+    def build_bar(self):
+        for w in self.bar.winfo_children():
+            w.destroy()
+        kind = self.kind
+        button(self.bar, "＋ Import", self.pick_files, width=100, height=32).pack(side="left")
+        if kind in ("world", "resourcepack", "shader", "datapack"):
+            button(self.bar, "Import folder", self.pick_folder, primary=False, width=120, height=32).pack(side="left", padx=6)
+        button(self.bar, "🔍 Find online", self.toggle_online, primary=False, width=130, height=32).pack(side="left", padx=(0, 6))
+        button(self.bar, "Open folder", lambda: self.cm.open_folder(self.inst, kind, self.world), primary=False,
+               width=110, height=32).pack(side="left")
+        if kind != "world":
+            self.upd_btn = button(self.bar, "Check updates", self.check_updates, primary=False, width=130, height=32)
+            self.upd_btn.pack(side="left", padx=6)
+        if kind == "mod":
+            button(self.bar, "🛠 Fix problems", self.fix, primary=False, width=130, height=32).pack(side="left")
+        if kind == "datapack":
+            worlds = [w.name for w in self.cm.worlds(self.inst)] or ["(no worlds)"]
+            self.world = self.world if self.world in worlds else worlds[0]
+            self.world = None if self.world == "(no worlds)" else self.world
+            var = ctk.StringVar(value=self.world or worlds[0])
+            menu(self.bar, worlds, var, self.on_world, width=190).pack(side="right")
+            label(self.bar, "World:", 12, color=MUTED).pack(side="right", padx=6)
+
+    def on_tab(self, text):
+        self.kind = dict(self.TABS)[text]
+        self.results, self.updates = None, {}
+        self.search_row.pack_forget()
+        self.world = None
+        self.build_bar()
+        self.reload()
+
+    def on_world(self, name):
+        self.world = name
+        self.reload()
+
+    def toggle_online(self):
+        if self.search_row.winfo_ismapped():
+            self.search_row.pack_forget()
+            self.results = None
+            self.render()
+        else:
+            self.search_row.pack(fill="x", padx=20, pady=4, before=self.host)
+            self.query.focus_set()
+
+    # -- data ---------------------------------------------------------------------
+    def set_status(self, text, color=MUTED):
+        if self.winfo_exists():
+            self.status.configure(text=text, text_color=color)
+
+    def reload(self):
+        self.token += 1
+        tok = self.token
+        self.set_status("Loading...")
+
+        def work():
+            try:
+                items = self.cm.list(self.inst, self.kind, self.world)
+            except Exception as exc:    # noqa: BLE001
+                self.app.ui(self.set_status, f"Could not read folder: {exc}", RED)
+                return
+            self.app.ui(self.loaded, tok, items)
+        self.app.bg(work)
+
+    def loaded(self, tok, items):
+        if tok != self.token or not self.winfo_exists():
+            return
+        self.items = items
+        self.render()
+
+    def render(self):
+        if not self.winfo_exists():
+            return
+        for w in self.host.winfo_children():
+            w.destroy()
+        if self.results is not None:
+            label(self.host, "Online results", 13, "bold", CYAN, anchor="w").pack(anchor="w", pady=(0, 2))
+            for item in self.results["items"]:
+                self.online_row(item)
+            if self.results["notes"]:
+                label(self.host, "\n".join(self.results["notes"]), 11, color=AMBER, wraplength=860,
+                      justify="left").pack(anchor="w", pady=4)
+            label(self.host, "Installed", 13, "bold", CYAN, anchor="w").pack(anchor="w", pady=(12, 2))
+        for item in self.items:
+            self.item_row(item)
+        if not self.items:
+            hint = {"mod": "No mods yet. Press Import or Find online.",
+                    "datapack": "No data packs here. Pick a world above, then Import / Find online." if self.world else
+                                "Data packs live inside a world - create or import a world first.",
+                    "world": "No worlds yet. Import a world .zip or folder."}.get(self.kind, "Nothing here yet.")
+            label(self.host, hint, 13, color=MUTED).pack(pady=40)
+        problems = sum(1 for i in self.items for _ in i.issues)
+        enabled = sum(1 for i in self.items if i.enabled)
+        text = f"{len(self.items)} item(s), {enabled} enabled"
+        if self.kind == "mod":
+            text += f" - {problems} problem(s) found" if problems else " - no problems found"
+        self.set_status(text, AMBER if problems else MUTED)
+
+    def item_row(self, item):
+        r = card(self.host, corner_radius=10, border_color=ISSUE_COLORS.get(item.worst, BORDER) if item.issues else BORDER)
+        r.pack(fill="x", pady=3)
+        top = ctk.CTkFrame(r, fg_color="transparent")
+        top.pack(fill="x", padx=10, pady=(8, 4 if item.issues else 8))
+        if item.kind != "world":
+            sw = ctk.CTkSwitch(top, text="", width=44, command=lambda i=item: self.toggle(i), progress_color=GREEN)
+            sw.pack(side="left", padx=(0, 8))
+            sw.select() if item.enabled else sw.deselect()
+        label(top, KIND_ICONS[item.kind], 20, width=34).pack(side="left")
+        txt = ctk.CTkFrame(top, fg_color="transparent")
+        txt.pack(side="left", fill="x", expand=True, padx=6)
+        title = (item.title or item.name)[:60] + (f"  {item.version[:24]}" if item.version else "")
+        label(txt, title, 13, "bold", TXT if item.enabled else MUTED, anchor="w").pack(anchor="w")
+        sub = f"{item.size / 1e6:.1f} MB"
+        sub = f"{item.note}  -  {sub}" if item.note else sub
+        label(txt, sub[:110], 11, color=MUTED, anchor="w").pack(anchor="w")
+        upd = self.updates.get(item.path)
+        if upd:
+            button(top, f"Update -> {upd['version_number'][:14]}", lambda i=item, u=upd: self.apply_update(i, u),
+                   width=150, height=28, font=F(11, "bold")).pack(side="right", padx=(6, 0))
+        if item.kind == "world":
+            button(top, "Backup", lambda i=item: self.backup_world(i), primary=False, width=80, height=28,
+                   font=F(11, "bold")).pack(side="right", padx=(6, 0))
+        button(top, "Delete", lambda i=item: self.delete(i), primary=False, width=80, height=28,
+               font=F(11, "bold")).pack(side="right", padx=(6, 0))
+        for issue in item.issues:
+            label(r, ("✖ " if issue["level"] == "error" else "⚠ ") + issue["text"], 11, color=ISSUE_COLORS[issue["level"]],
+                  anchor="w", wraplength=820, justify="left").pack(anchor="w", padx=62, pady=(0, 4))
+
+    def online_row(self, item):
+        r = card(self.host, height=60, corner_radius=10)
+        r.pack(fill="x", pady=3)
+        ic = label(r, KIND_ICONS.get(item["ptype"], "🧩"), 20, width=44, height=44)
+        ic.pack(side="left", padx=(10, 6), pady=8)
+        if item.get("icon") or item.get("thumb"):
+            self.app.images.load(item["icon"] or item["thumb"], (44, 44), ic)
+        t = ctk.CTkFrame(r, fg_color="transparent")
+        t.pack(side="left", fill="x", expand=True)
+        label(t, item["title"][:48], 13, "bold", anchor="w").pack(anchor="w")
+        src = "Modrinth" if item["source"] == "modrinth" else "CurseForge"
+        label(t, f"{src} - by {item['author']} - ⬇ {B.fmt_num(item['downloads'])}", 11, color=MUTED, anchor="w").pack(anchor="w")
+        button(r, "Versions…", lambda it=item: VersionPicker(self.app, self.inst, it, lambda v, it=it: self.install(it, v)),
+               primary=False, width=100, height=30, font=F(12, "bold")).pack(side="right", padx=(0, 10))
+        button(r, "Install", lambda it=item: self.install(it, None), width=90, height=30,
+               font=F(12, "bold")).pack(side="right", padx=6)
+
+    # -- actions ------------------------------------------------------------------
+    def run(self, text, job, done=None):
+        """Run job() in the background with a status line; refresh the list afterwards."""
+        self.set_status(text, CYAN)
+
+        def work():
+            try:
+                res = job()
+                self.app.ui(self.finished, res, done, None)
+            except Exception as exc:    # noqa: BLE001
+                self.app.ui(self.finished, None, done, exc)
+        self.app.bg(work)
+
+    def finished(self, res, done, error):
+        if error:
+            self.app.log(f"Content manager error: {error}")
+            self.set_status(f"Error: {error}", RED)
+            return
+        if done:
+            done(res)
+        self.reload()
+
+    def toggle(self, item):
+        self.run(f"{'Disabling' if item.enabled else 'Enabling'} {item.name}...",
+                 lambda: self.cm.toggle(self.inst, item, self.world))
+
+    def delete(self, item):
+        what = "world (all progress)" if item.kind == "world" else "file"
+        if messagebox.askyesno("Delete", f"Delete this {what}?\n\n{item.name}"):
+            self.run(f"Deleting {item.name}...", lambda: self.cm.delete(self.inst, item))
+
+    def backup_world(self, item):
+        self.run(f"Backing up {item.title}...", lambda: self.cm.backup_world(self.inst, item),
+                 lambda out: self.app.toast(f"✓ World backup saved: {out.name}", GREEN))
+
+    def pick_files(self):
+        paths = filedialog.askopenfilenames(title="Import files (mods, packs, shaders, worlds, modpacks)", filetypes=[
+            ("Minecraft content", "*.jar *.zip *.mrpack"), ("All files", "*.*")])
+        if paths:
+            self.do_import(list(paths))
+
+    def pick_folder(self):
+        path = filedialog.askdirectory(title="Import a folder (world / resource pack / shader)")
+        if path:
+            self.do_import([path])
+
+    def do_import(self, paths):
+        inst, world = self.inst, self.world
+
+        def done(results):
+            ok = [r for r in results if r[3]]
+            bad = [r for r in results if not r[3]]
+            for path, kind, msg, good in results:
+                self.app.log(f"Import {Path(path).name}: {msg}")
+            for path, kind, msg, good in ok:
+                if kind == "modpack":
+                    self.app.install_pack(None, local_file=path)
+            self.app.refresh_addon_views()
+            if bad:
+                messagebox.showwarning("Import", "\n".join(f"{Path(p).name}: {m}" for p, _, m, _ in bad))
+            if ok:
+                self.app.toast(f"✓ Imported {len(ok)} item(s)" + (f", {len(bad)} failed" if bad else ""),
+                               GREEN if not bad else AMBER)
+        self.run("Importing...", lambda: self.cm.import_files(inst, paths, world, lambda s: self.app.ui(self.set_status, s, CYAN)),
+                 done)
+
+    def search_online(self):
+        q = self.query.get().strip()
+        if not q:
+            self.results = None
+            return self.render()
+        any_mc, kind = self.any_var.get(), self.kind
+        if kind == "world":
+            return self.set_status("Worlds are not on Modrinth - use Import.", AMBER)
+
+        def job():
+            items, notes = self.cm.search(self.inst, kind, q, any_mc)
+            return {"items": items, "notes": notes}
+
+        def done(res):
+            self.results = res
+        self.run(f"Searching for '{q}'...", job, done)
+
+    def install(self, item, version):
+        if item["ptype"] == "datapack" and not self.world and not self.cm.worlds(self.inst):
+            return self.set_status("Create / import a world first - data packs live inside a world.", AMBER)
+        self.app.install_item(item, on_done=lambda: self.winfo_exists() and self.reload(), version=version,
+                              world=self.world)
+
+    def check_updates(self):
+        kind, world = self.kind, self.world
+
+        def done(updates):
+            self.updates = updates
+            self.set_status(f"{len(updates)} update(s) available" if updates else "Everything is up to date",
+                            AMBER if updates else GREEN)
+            if updates and messagebox.askyesno("Updates", f"{len(updates)} update(s) available. Update all now?"):
+                self.update_all()
+        self.run("Checking for updates...", lambda: self.cm.check_updates(self.inst, kind, world), done)
+
+    def apply_update(self, item, version):
+        self.run(f"Updating {item.name}...", lambda: self.cm.apply_update(self.inst, item.path, version, item.kind, self.world),
+                 lambda name: self.updates.pop(item.path, None))
+
+    def update_all(self):
+        updates, kind, world = dict(self.updates), self.kind, self.world
+        self.run(f"Updating {len(updates)} file(s)...", lambda: self.cm.update_all(self.inst, kind, updates, world),
+                 lambda names: (self.updates.clear(), self.app.toast(f"✓ Updated {len(names)} file(s)", GREEN)))
+
+    def fix(self):
+        items = list(self.items)
+
+        def done(lines):
+            self.app.mgr.save()
+            self.update_sub()
+            self.app.warm_instance()
+            messagebox.showinfo("Fix problems", "\n".join(lines))
+        self.run("Fixing problems...", lambda: self.cm.fix(self.inst, items, lambda s: self.app.ui(self.set_status, s, CYAN)), done)
+
+
 class App(ctk.CTk):
     def __init__(self):
         super().__init__()
@@ -1985,6 +2539,8 @@ class App(ctk.CTk):
         self.mr, self.cf = B.Modrinth(), B.CurseForge(self.cfg)
         self.packs = B.PackInstaller(self.cfg, self.mgr, self.cf)
         self.store = B.Store(self.mr, self.cf)
+        self.content = C.ContentManager(self.cfg, self.store, self.custom_mods, self.launcher)
+        self.launcher.on_instance_changed = lambda inst: self.mgr.save()
         self.agent = B.Agent(self.cfg)
         self.images = ImageStore(self)
         self.logs, self.panels, self.icon_urls, self.icon_waiters = [], [], {}, []
@@ -2013,10 +2569,15 @@ class App(ctk.CTk):
             "Agent (AI)": AgentPage(self.content, self)}
         self.toast_lbl = label(self, "", 13, "bold", "white", corner_radius=10, height=40, wraplength=760)
         self.show("Dashboard")
+        try:
+            intro.start_intro(self)                      # intro video + "Optimizing your PC" overlay (if downloaded)
+        except Exception as e:                           # noqa: BLE001 - the intro must never stop the app from opening
+            self.log(f"Intro skipped: {e}")
         self.bg(self.load_addon_icons)
         self.warm_instance()
         self.log("Supersonic Client started")
         self.after(1500, self.sync_custom_mods)          # check the mods repo for new / updated mods
+        self.after(2500, self.warm_translation)          # fetch the D3D12 engine in the background (Windows)
 
     # -- threading helpers --
     def ui(self, fn, *args):
@@ -2148,6 +2709,16 @@ class App(ctk.CTk):
                 pass        # offline or failed: PLAY will retry and show the real error
         self.bg(work)
 
+    def warm_translation(self):
+        """Fills the translation folder (engine DLLs + shadow JRE) in the background so the first game start is ready."""
+        def work():
+            self.launcher.translation.warm()
+            self.ui(self.pages["Settings"].refresh_status)
+        self.bg(work)
+
+    def open_manager(self, kind="mod", inst=None):
+        ContentWindow(self, inst or self.inst, kind)
+
     # -- feedback --
     def toast(self, msg, color=BLUE):
         self.toast_lbl.configure(text=f"   {msg}   ", fg_color=color)
@@ -2225,7 +2796,7 @@ class App(ctk.CTk):
                 self.ui(self.pages["Settings"].refresh_status)
         self.bg(work)
 
-    def launch_game(self, server=None):
+    def launch_game(self, server=None, auto_fixed=False):
         if self.running:
             return
         dash = self.pages["Dashboard"]
@@ -2267,8 +2838,19 @@ class App(ctk.CTk):
                     retry = True                         # Auto mode: D3D12 crashed, run again with plain OpenGL
                     self.log("D3D12 translation crashed at start - switching to OpenGL")
                     self.ui(self.toast, "D3D12 failed - restarting with OpenGL", AMBER)
+                elif early_crash and not auto_fixed:
+                    # a mod whose Mixins fail on this Minecraft version: disable it and start again once
+                    moved = self.agent.fix_mixin(inst, self.agent.read_logs(inst))
+                    for name in moved:
+                        self.custom_mods.block(inst, name)       # keep the repo sync from putting it back
+                        self.log(f"Disabled incompatible mod: {name}")
+                    if moved:
+                        retry = True
+                        self.ui(self.toast, f"Disabled {', '.join(moved)} (Mixin error) - restarting", AMBER)
+                    else:
+                        self.launcher.invalidate(inst)  # next PLAY re-verifies game files once
                 elif early_crash:
-                    self.launcher.invalidate(inst)      # next PLAY re-verifies game files once
+                    self.launcher.invalidate(inst)
                 if proc.returncode and not retry:
                     self.log(f"Game exited with code {proc.returncode}")
                     self.ui(self.toast, "Game crashed - open Agent (AI) and press Scan & Fix", AMBER)
@@ -2278,7 +2860,7 @@ class App(ctk.CTk):
             finally:
                 self.ui(self.launch_done)
                 if retry:
-                    self.ui(self.launch_game, server)
+                    self.ui(self.launch_game, server, True)
         self.bg(work)
 
     def launch_done(self):
@@ -2351,14 +2933,14 @@ class App(ctk.CTk):
             self.ui(self.refresh_addon_views)
         self.bg(work)
 
-    def install_item(self, item, on_done=None):
-        """Install one online search result (mod / resource pack / shader) from Modrinth or CurseForge."""
+    def install_item(self, item, on_done=None, version=None, world=None):
+        """Install one online search result (mod / pack / shader / data pack). `version` pins an exact build."""
         inst = self.inst
         self.toast(f"Installing {item['title']}...")
 
         def work():
             try:
-                info = self.store.install(item, inst, lambda s: None, B.Seen())
+                info = self.content.install(inst, item, version, world)
                 if info:
                     inst.addons[item["title"]] = info
                     self.mgr.save()
@@ -2392,6 +2974,8 @@ class App(ctk.CTk):
 
         def work():
             results = self.agent.scan(self.inst)
+            for name in self.agent.last_fixed:               # keep the repo sync from reinstalling a disabled mod
+                self.custom_mods.block(self.inst, name)
             icons = {"ok": "✓", "fix": "🛠", "warn": "⚠"}
             text = "\n".join(f"{icons[lvl]} {msg}" for lvl, msg in results)
             fixed = sum(lvl == "fix" for lvl, _ in results)

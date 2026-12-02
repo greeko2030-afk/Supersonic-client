@@ -1,0 +1,245 @@
+"""Start-up intro: a video from GitHub with an "Optimizing your PC 1-100%" overlay that follows the video time.
+
+* IntroStore  - finds the video in a GitHub repo, downloads it once (cached by git blob sha), never blocks start-up.
+* VideoPlayer - decodes frames in a background thread at the video's real speed (OpenCV), reports progress 0..1.
+* IntroOverlay - full-window overlay (Tk) that shows the frames, the text and the percentage, Skip button / Esc / click.
+
+Without OpenCV or without a downloaded video the app simply starts normally.
+"""
+import json
+import re
+import threading
+import time
+import tkinter as tk
+from pathlib import Path
+
+import customtkinter as ctk
+from PIL import Image, ImageTk
+
+import backend as B
+
+try:
+    import cv2
+except ImportError:                      # pragma: no cover - the intro is optional
+    cv2 = None
+
+INTRO_DIR = B.APP_DIR / "intro"
+INTRO_STATE = INTRO_DIR / "intro.json"
+VIDEO_RE = re.compile(r"^(?:.*/)?intro\.(mp4|webm|mov|mkv|avi|m4v)$", re.I)
+VIDEO_EXTS = (".mp4", ".webm", ".mov", ".mkv", ".avi", ".m4v")
+
+
+class IntroStore:
+    """Keeps ONE cached copy of the intro video and refreshes it in the background when the repo has a new one."""
+
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self._lock = threading.Lock()
+
+    def _state(self):
+        try:
+            return json.loads(INTRO_STATE.read_text("utf-8"))
+        except Exception:                # noqa: BLE001
+            return {}
+
+    def cached(self):
+        """Path of the downloaded video or None."""
+        path = self._state().get("file")
+        return Path(path) if path and Path(path).is_file() else None
+
+    def find_in_repo(self, repo):
+        """The video entry of the repo tree: the configured path, else <any folder>/intro.<ext>."""
+        r = B.http_get(f"{B.GH_API}/repos/{repo}/git/trees/HEAD?recursive=1", timeout=15)
+        r.raise_for_status()
+        wanted = str(self.cfg.get("intro_path") or "").strip().strip("/")
+        blobs = [i for i in r.json().get("tree", []) if i.get("type") == "blob"]
+        if wanted:
+            return next((i for i in blobs if i["path"].lower() == wanted.lower()), None)
+        matches = sorted((i for i in blobs if VIDEO_RE.match(i["path"])), key=lambda i: (i["path"].count("/"), i["path"]))
+        return matches[0] if matches else None
+
+    def refresh(self):
+        """Download the video if it is new. Returns the cached path (maybe an older one) or None. Never raises."""
+        with self._lock:
+            try:
+                repo = str(self.cfg.get("intro_repo") or "").strip()
+                if not repo:
+                    return self.cached()
+                item = self.find_in_repo(repo)
+                state = self._state()
+                if not item:
+                    return self.cached()
+                dest = INTRO_DIR / ("intro" + Path(item["path"]).suffix.lower())
+                if state.get("sha") == item["sha"] and dest.is_file():
+                    return dest
+                INTRO_DIR.mkdir(parents=True, exist_ok=True)
+                B.Translation._download_engine_file(repo, "HEAD", item, dest)
+                INTRO_STATE.write_text(json.dumps({"sha": item["sha"], "file": str(dest), "path": item["path"],
+                                                   "time": time.time()}), "utf-8")
+                return dest
+            except Exception:            # noqa: BLE001 - offline / no video yet: start the app without an intro
+                return self.cached()
+
+
+class VideoPlayer:
+    """Plays a video file in a thread. read(): latest frame as PIL image; progress: 0..1 of the video TIME."""
+
+    def __init__(self, path):
+        self.path = str(path)
+        self.size = (1280, 720)           # target size, updated by the UI
+        self.progress, self.done, self.error = 0.0, False, None
+        self.duration, self.fps = 0.0, 30.0
+        self._frame, self._lock, self._stop = None, threading.Lock(), threading.Event()
+        self._thread = None
+
+    @staticmethod
+    def available():
+        return cv2 is not None
+
+    def open(self):
+        cap = cv2.VideoCapture(self.path)
+        if not cap.isOpened():
+            raise RuntimeError("cannot open video")
+        self.fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
+        frames = cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0
+        self.duration = frames / self.fps if frames > 0 else 0.0
+        if self.duration <= 0:
+            cap.release()
+            raise RuntimeError("video has no length")
+        return cap
+
+    def start(self):
+        cap = self.open()
+        self._thread = threading.Thread(target=self._run, args=(cap,), daemon=True)
+        self._thread.start()
+
+    def stop(self):
+        self._stop.set()
+
+    def read(self):
+        with self._lock:
+            frame, self._frame = self._frame, None
+        return frame
+
+    def _fit(self, rgb):
+        """Scale to fit inside the target size, black bars around (letterbox)."""
+        tw, th = self.size
+        h, w = rgb.shape[:2]
+        scale = min(tw / w, th / h)
+        nw, nh = max(1, int(w * scale)), max(1, int(h * scale))
+        img = Image.fromarray(rgb).resize((nw, nh), Image.BILINEAR)
+        canvas = Image.new("RGB", (tw, th), (0, 0, 0))
+        canvas.paste(img, ((tw - nw) // 2, (th - nh) // 2))
+        return canvas
+
+    def _run(self, cap):
+        start, index = time.perf_counter(), 0
+        try:
+            while not self._stop.is_set():
+                due = start + index / self.fps
+                late = time.perf_counter() - due
+                if late > 1.0 / self.fps:                 # behind schedule: drop frames instead of slowing the video
+                    if not cap.grab():
+                        break
+                    index += 1
+                    self.progress = min(index / self.fps / self.duration, 1.0)
+                    continue
+                ok, bgr = cap.read()
+                if not ok:
+                    break
+                rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+                frame = self._fit(rgb)
+                wait = due - time.perf_counter()
+                if wait > 0:
+                    time.sleep(wait)
+                with self._lock:
+                    self._frame = frame
+                index += 1
+                self.progress = min(index / self.fps / self.duration, 1.0)
+        except Exception as exc:         # noqa: BLE001
+            self.error = exc
+        finally:
+            cap.release()
+            self.progress = 1.0 if not self._stop.is_set() and not self.error else self.progress
+            self.done = True
+
+
+def percent_for(progress):
+    """Video time -> 1..100 (never 0, 100 only at the very end)."""
+    return max(1, min(100, int(progress * 100) + 1)) if progress < 1.0 else 100
+
+
+class IntroOverlay(tk.Frame):
+    """Covers the whole window while the intro plays. on_close() is called exactly once when it ends or is skipped."""
+
+    def __init__(self, app, player, on_close):
+        super().__init__(app, bg="#000000", highlightthickness=0)
+        self.app, self.player, self.on_close, self.closed = app, player, on_close, False
+        self.screen = tk.Label(self, bg="#000000", bd=0, highlightthickness=0)
+        self.screen.place(relx=0, rely=0, relwidth=1, relheight=1)
+        bar = tk.Frame(self, bg="#000000")
+        bar.place(relx=0.5, rely=1.0, anchor="s", y=-34, relwidth=0.5)
+        self.title = tk.Label(bar, text="Optimizing your PC", bg="#000000", fg="#F3F6FB", font=("Segoe UI", 18, "bold"))
+        self.title.pack()
+        self.pct = tk.Label(bar, text="1%", bg="#000000", fg="#38BDF8", font=("Segoe UI", 28, "bold"))
+        self.pct.pack()
+        self.track = tk.Frame(bar, bg="#18253D", height=6)
+        self.track.pack(fill="x", pady=(6, 0))
+        self.fill = tk.Frame(self.track, bg="#2563EB", height=6)
+        self.fill.place(x=0, y=0, relheight=1, relwidth=0.01)
+        skip = tk.Label(self, text="Skip  ›", bg="#0B1220", fg="#8B97AD", font=("Segoe UI", 11), padx=12, pady=5, cursor="hand2")
+        skip.place(relx=1.0, x=-20, y=20, anchor="ne")
+        skip.bind("<Button-1>", lambda e: self.finish())
+        app.bind("<Escape>", lambda e: self.finish(), add="+")
+        self.place(relx=0, rely=0, relwidth=1, relheight=1)
+        self.lift()
+        self._photo = None
+        self.after(16, self.tick)
+
+    def tick(self):
+        if self.closed:
+            return
+        p = self.player
+        w, h = max(self.winfo_width(), 2), max(self.winfo_height(), 2)
+        p.size = (w, h)
+        frame = p.read()
+        if frame is not None:
+            self._photo = ImageTk.PhotoImage(frame)
+            self.screen.configure(image=self._photo)
+        progress = 1.0 if p.done and not p.error else p.progress
+        value = percent_for(progress)
+        self.pct.configure(text=f"{value}%")
+        self.fill.place_configure(relwidth=value / 100)
+        if p.done:
+            return self.after(250 if not p.error else 0, self.finish)
+        self.after(16, self.tick)
+
+    def finish(self):
+        if self.closed:
+            return
+        self.closed = True
+        self.player.stop()
+        try:
+            self.app.unbind("<Escape>")
+        except Exception:                # noqa: BLE001
+            pass
+        self.destroy()
+        self.on_close()
+
+
+def start_intro(app, on_close=lambda: None):
+    """Show the intro if enabled, OpenCV exists and the video is already downloaded. Always refreshes in the background."""
+    store = IntroStore(app.cfg)
+    threading.Thread(target=store.refresh, daemon=True).start()
+    if not app.cfg.get("intro_enabled", True) or not VideoPlayer.available():
+        return False
+    video = store.cached()
+    if not video:
+        return False
+    player = VideoPlayer(video)
+    try:
+        player.start()
+    except Exception:                    # noqa: BLE001
+        return False
+    IntroOverlay(app, player, on_close)
+    return True
