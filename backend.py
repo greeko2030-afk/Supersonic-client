@@ -1442,6 +1442,43 @@ class CustomMods:
 # OpenGL -> Direct3D 12 translation (Windows only, Mesa GLon12)
 # ----------------------------------------------------------------------------
 GH_MEDIA = "https://media.githubusercontent.com/media"
+
+
+def gh_fetch_direct(repo, path, dest, etag=None, ref="HEAD"):
+    """Download one repo file WITHOUT the GitHub API (the API allows only 60 requests/hour per IP and answers
+    '403 rate limit exceeded'). Uses raw.githubusercontent.com, and media.githubusercontent.com for Git LFS files.
+    Returns ("new", etag) | ("same", etag) | ("missing", None)."""
+    dest = Path(dest)
+    quoted = requests.utils.quote(path)
+    headers = {"If-None-Match": etag} if etag and dest.is_file() else {}
+    tmp = dest.with_name(f"{dest.name}.{uuid.uuid4().hex[:8]}.part")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        with http_get(f"{GH_RAW}/{repo}/{ref}/{quoted}", stream=True, timeout=60, headers=headers) as r:
+            if r.status_code == 404:
+                return "missing", None
+            if r.status_code == 304:
+                return "same", etag
+            r.raise_for_status()
+            new_etag = r.headers.get("ETag")
+            chunks = r.iter_content(1 << 18)
+            first = next(chunks, b"")
+            if first.startswith(b"version https://git-lfs") and len(first) < 400:      # Git LFS pointer -> real file
+                with http_get(f"{GH_MEDIA}/{repo}/{ref}/{quoted}", stream=True, timeout=60) as m:
+                    m.raise_for_status()
+                    new_etag = m.headers.get("ETag") or new_etag
+                    with open(tmp, "wb") as f:
+                        for chunk in m.iter_content(1 << 18):
+                            f.write(chunk)
+            else:
+                with open(tmp, "wb") as f:
+                    f.write(first)
+                    for chunk in chunks:
+                        f.write(chunk)
+        os.replace(tmp, dest)
+        return "new", new_etag
+    finally:
+        tmp.unlink(missing_ok=True)
 TRANSLATION_STATE = APP_DIR / "translation.json"
 ENGINE_REQUIRED = ("opengl32.dll", "libgallium_wgl.dll")        # without these Mesa cannot start
 ENGINE_FILES = ENGINE_REQUIRED + ("dxil.dll", "libglapi.dll", "libEGL.dll", "libGLESv1_CM.dll", "libGLESv2.dll")
@@ -1449,6 +1486,7 @@ TRANSLATION_MODES = ("Auto", "OpenGL", "D3D12")
 TRANSLATION_FOLDERS = ("Hidden Folder (Default)", "Visible Folder")
 FILE_ATTRIBUTE_HIDDEN = 0x2
 ENGINE_RETRY_SECONDS = 6 * 3600        # after a failed engine download do not hit the network again for this long
+MESA_HOME = "https://github.com/pal1000/mesa-dist-win"
 MESA_LATEST = "https://api.github.com/repos/pal1000/mesa-dist-win/releases/latest"   # public Mesa builds for Windows
 FILE_ATTRIBUTE_REPARSE_POINT = 0x400
 
@@ -1743,16 +1781,38 @@ class Translation:
                 for chunk in r.iter_content(1 << 16):
                     f.write(chunk)
 
+    def _mesa_assets(self):
+        """(tag, [{name, size, browser_download_url}]) of the newest mesa-dist-win release. GitHub API first; when it
+        is rate limited, read the public release web page instead (no limit like the API has)."""
+        try:
+            r = http_get(MESA_LATEST)
+            r.raise_for_status()
+            rel = r.json()
+            found = [a for a in rel.get("assets", []) if a["name"].lower().endswith((".7z", ".zip"))]
+            if found:
+                return rel.get("tag_name", "?"), found
+        except Exception as exc:                    # noqa: BLE001
+            self.tlog(f"release API unavailable ({exc}); reading the release web page")
+        home = MESA_HOME
+        r = http_get(f"{home}/releases/latest")
+        r.raise_for_status()
+        tag = r.url.rstrip("/").split("/")[-1]
+        page = http_get(f"{home}/releases/expanded_assets/{tag}")
+        page.raise_for_status()
+        assets = []
+        for href in dict.fromkeys(re.findall(r'href="(/pal1000/mesa-dist-win/releases/download/[^"]+)"', page.text)):
+            name = requests.utils.unquote(href.rsplit("/", 1)[-1])
+            if name.lower().endswith((".7z", ".zip")):
+                assets.append({"name": name, "size": 0, "browser_download_url": MESA_HOME.split("/pal1000")[0] + href})
+        return tag, assets
+
     def _download_mesa(self, eng, status=None):
         """Last resort: take the Mesa GLon12 files from the public mesa-dist-win release (x64 build)."""
         if _host_arch() not in ("x64", "AMD64", "x86_64", "amd64"):
             raise RuntimeError(f"No public Mesa build for {_host_arch()}")
-        r = http_get(MESA_LATEST)
-        r.raise_for_status()
-        rel = r.json()
-        assets = [a for a in rel.get("assets", []) if a["name"].lower().endswith((".7z", ".zip"))]
+        tag, assets = self._mesa_assets()
         names = ", ".join(a["name"] for a in assets) or "none"
-        self.tlog(f"mesa release {rel.get('tag_name')}: assets = {names}")
+        self.tlog(f"mesa release {tag}: assets = {names}")
 
         def score(a):                                   # prefer 'release' + 'msvc', never debug / development / pdb
             n = a["name"].lower()
@@ -1767,7 +1827,7 @@ class Translation:
         work.mkdir(parents=True)
         try:
             if status:
-                status(f"Downloading Mesa D3D12 engine ({asset['size'] // 1_000_000} MB)...")
+                status("Downloading Mesa D3D12 engine (about 60 MB)...")
             self.tlog(f"downloading {asset['name']} ({asset['size']} bytes)")
             arc = work / asset["name"]
             with http_get(asset["browser_download_url"], stream=True, timeout=60) as resp:
@@ -1826,19 +1886,13 @@ class Translation:
         repo = str(self.cfg.get("engine_repo") or "greeko2030-afk/Supersonic-Client")
         if status:
             status("Downloading D3D12 translation engine...")
-        try:
-            r = http_get(f"{GH_API}/repos/{repo}/git/trees/HEAD?recursive=1")
-            r.raise_for_status()
-            wanted = {n.lower() for n in ENGINE_FILES}
-            items = [i for i in r.json().get("tree", [])
-                     if i.get("type") == "blob" and i["path"].lower().startswith("engine/")
-                     and i["path"].count("/") == 1 and i["path"].split("/")[-1].lower() in wanted
-                     and not (eng / i["path"].split("/")[-1]).is_file()]
-            for item in items:
-                self._download_engine_file(repo, "HEAD", item, eng / item["path"].split("/")[-1])
-        except Exception as exc:                   # noqa: BLE001
-            reasons.append(f"{repo}: {exc}")
-            self.tlog(f"repo engine/ download failed: {exc}")
+        for name in [n for n in ENGINE_FILES if not (eng / n).is_file()]:
+            try:
+                state, _ = gh_fetch_direct(repo, f"engine/{name}", eng / name)
+                self.tlog(f"repo engine/{name}: {state}")
+            except Exception as exc:               # noqa: BLE001
+                reasons.append(f"{repo}/{name}: {exc}")
+                self.tlog(f"repo engine/{name} download failed: {exc}")
         if self.engine_missing():
             try:
                 self._download_mesa(eng, status)

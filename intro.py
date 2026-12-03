@@ -25,7 +25,6 @@ except ImportError:                      # pragma: no cover - the intro is optio
 
 INTRO_DIR = B.APP_DIR / "intro"
 INTRO_STATE = INTRO_DIR / "intro.json"
-VIDEO_RE = re.compile(r"^(?:.*/)?intro\.(mp4|webm|mov|mkv|avi|m4v)$", re.I)
 VIDEO_EXTS = (".mp4", ".webm", ".mov", ".mkv", ".avi", ".m4v")
 
 
@@ -47,36 +46,32 @@ class IntroStore:
         path = self._state().get("file")
         return Path(path) if path and Path(path).is_file() else None
 
-    def find_in_repo(self, repo):
-        """The video entry of the repo tree: the configured path, else <any folder>/intro.<ext>."""
-        r = B.http_get(f"{B.GH_API}/repos/{repo}/git/trees/HEAD?recursive=1", timeout=15)
-        r.raise_for_status()
+    def candidates(self):
         wanted = str(self.cfg.get("intro_path") or "").strip().strip("/")
-        blobs = [i for i in r.json().get("tree", []) if i.get("type") == "blob"]
         if wanted:
-            return next((i for i in blobs if i["path"].lower() == wanted.lower()), None)
-        matches = sorted((i for i in blobs if VIDEO_RE.match(i["path"])), key=lambda i: (i["path"].count("/"), i["path"]))
-        return matches[0] if matches else None
+            return [wanted]
+        names = [f"intro{ext}" for ext in VIDEO_EXTS]
+        return [f"assets/{n}" for n in names] + names
 
     def refresh(self):
-        """Download the video if it is new. Returns the cached path (maybe an older one) or None. Never raises."""
+        """Download the video if it is new (conditional request, no GitHub API -> no rate limit). Never raises."""
         with self._lock:
             try:
                 repo = str(self.cfg.get("intro_repo") or "").strip()
                 if not repo:
                     return self.cached()
-                item = self.find_in_repo(repo)
                 state = self._state()
-                if not item:
-                    return self.cached()
-                dest = INTRO_DIR / ("intro" + Path(item["path"]).suffix.lower())
-                if state.get("sha") == item["sha"] and dest.is_file():
-                    return dest
                 INTRO_DIR.mkdir(parents=True, exist_ok=True)
-                B.Translation._download_engine_file(repo, "HEAD", item, dest)
-                INTRO_STATE.write_text(json.dumps({"sha": item["sha"], "file": str(dest), "path": item["path"],
-                                                   "time": time.time()}), "utf-8")
-                return dest
+                paths = [state["path"]] if state.get("path") and not self.cfg.get("intro_path") else self.candidates()
+                for path in paths:
+                    dest = INTRO_DIR / ("intro" + Path(path).suffix.lower())
+                    result, etag = B.gh_fetch_direct(repo, path, dest, state.get("etag") if state.get("path") == path else None)
+                    if result == "missing":
+                        continue
+                    INTRO_STATE.write_text(json.dumps({"etag": etag, "file": str(dest), "path": path,
+                                                       "time": time.time()}), "utf-8")
+                    return dest
+                return self.cached()
             except Exception:            # noqa: BLE001 - offline / no video yet: start the app without an intro
                 return self.cached()
 
