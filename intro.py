@@ -121,16 +121,18 @@ class VideoPlayer:
             frame, self._frame = self._frame, None
         return frame
 
+    MAX_RENDER = (1280, 720)          # never render more pixels than this: the Tk image upload is the slow part
+
     def _fit(self, rgb):
-        """Scale to fit inside the target size, black bars around (letterbox)."""
-        tw, th = self.size
+        """Scale to fit the target size (capped), centred with black bars. Pure OpenCV: no per-frame PIL work."""
+        tw = max(2, min(self.size[0], self.MAX_RENDER[0]))
+        th = max(2, min(self.size[1], self.MAX_RENDER[1]))
         h, w = rgb.shape[:2]
         scale = min(tw / w, th / h)
         nw, nh = max(1, int(w * scale)), max(1, int(h * scale))
-        img = Image.fromarray(rgb).resize((nw, nh), Image.BILINEAR)
-        canvas = Image.new("RGB", (tw, th), (0, 0, 0))
-        canvas.paste(img, ((tw - nw) // 2, (th - nh) // 2))
-        return canvas
+        small = cv2.resize(rgb, (nw, nh), interpolation=cv2.INTER_AREA if scale < 1 else cv2.INTER_LINEAR)
+        top, left = (th - nh) // 2, (tw - nw) // 2
+        return cv2.copyMakeBorder(small, top, th - nh - top, left, tw - nw - left, cv2.BORDER_CONSTANT, value=(0, 0, 0))
 
     def _run(self, cap):
         start, index = time.perf_counter(), 0
@@ -147,8 +149,7 @@ class VideoPlayer:
                 ok, bgr = cap.read()
                 if not ok:
                     break
-                rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
-                frame = self._fit(rgb)
+                frame = cv2.cvtColor(self._fit(bgr), cv2.COLOR_BGR2RGB)   # resize first, colour-convert the small image
                 wait = due - time.perf_counter()
                 if wait > 0:
                     time.sleep(wait)
@@ -193,8 +194,8 @@ class IntroOverlay(tk.Frame):
         app.bind("<Escape>", lambda e: self.finish(), add="+")
         self.place(relx=0, rely=0, relwidth=1, relheight=1)
         self.lift()
-        self._photo = None
-        self.after(16, self.tick)
+        self._photo, self._shown, self._last_pct = None, None, 0
+        self.after(10, self.tick)
 
     def tick(self):
         if self.closed:
@@ -204,15 +205,21 @@ class IntroOverlay(tk.Frame):
         p.size = (w, h)
         frame = p.read()
         if frame is not None:
-            self._photo = ImageTk.PhotoImage(frame)
-            self.screen.configure(image=self._photo)
+            img = Image.fromarray(frame)
+            if self._photo is not None and self._shown == img.size:
+                self._photo.paste(img)                   # reuse the Tk image: much cheaper than creating a new one
+            else:
+                self._photo, self._shown = ImageTk.PhotoImage(img), img.size
+                self.screen.configure(image=self._photo)
         progress = 1.0 if p.done and not p.error else p.progress
         value = percent_for(progress)
-        self.pct.configure(text=f"{value}%")
-        self.fill.place_configure(relwidth=value / 100)
+        if value != self._last_pct:                      # touch the labels only when the number changes
+            self._last_pct = value
+            self.pct.configure(text=f"{value}%")
+            self.fill.place_configure(relwidth=value / 100)
         if p.done:
             return self.after(250 if not p.error else 0, self.finish)
-        self.after(16, self.tick)
+        self.after(8, self.tick)
 
     def finish(self):
         if self.closed:

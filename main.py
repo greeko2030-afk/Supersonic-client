@@ -2569,15 +2569,14 @@ class App(ctk.CTk):
             "Agent (AI)": AgentPage(self.content, self)}
         self.toast_lbl = label(self, "", 13, "bold", "white", corner_radius=10, height=40, wraplength=760)
         self.show("Dashboard")
-        try:
-            intro.start_intro(self)                      # intro video + "Optimizing your PC" overlay (if downloaded)
+        self.log("Supersonic Client started")
+        playing = False
+        try:                                             # intro video + "Optimizing your PC" overlay (if downloaded)
+            playing = intro.start_intro(self, self.run_startup_jobs)
         except Exception as e:                           # noqa: BLE001 - the intro must never stop the app from opening
             self.log(f"Intro skipped: {e}")
-        self.bg(self.load_addon_icons)
-        self.warm_instance()
-        self.log("Supersonic Client started")
-        self.after(1500, self.sync_custom_mods)          # check the mods repo for new / updated mods
-        self.after(2500, self.warm_translation)          # fetch the D3D12 engine in the background (Windows)
+        if not playing:
+            self.run_startup_jobs()
 
     # -- threading helpers --
     def ui(self, fn, *args):
@@ -2708,6 +2707,13 @@ class App(ctk.CTk):
             except Exception:
                 pass        # offline or failed: PLAY will retry and show the real error
         self.bg(work)
+
+    def run_startup_jobs(self):
+        """Heavy background work. Runs AFTER the intro so the video gets the whole CPU and plays smoothly."""
+        self.bg(self.load_addon_icons)
+        self.warm_instance()
+        self.after(300, self.sync_custom_mods)           # check the mods repo for new / updated mods
+        self.after(900, self.warm_translation)           # fill the translation folder (engine DLLs, shadow JRE)
 
     def warm_translation(self):
         """Fills the translation folder (engine DLLs + shadow JRE) in the background so the first game start is ready."""

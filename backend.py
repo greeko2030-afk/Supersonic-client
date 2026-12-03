@@ -1573,8 +1573,31 @@ class Translation:
     def cache_dir(self):
         return self.root / "cache"
 
+    def tlog(self, text):
+        """Append one line to <translation folder>/engine.log - open the folder to see what happened."""
+        try:
+            self.root.mkdir(parents=True, exist_ok=True)
+            log = self.root / "engine.log"
+            with open(log, "a", encoding="utf-8") as f:
+                f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {text}\n")
+            if log.stat().st_size > 200_000:
+                log.write_text("\n".join(log.read_text("utf-8").splitlines()[-300:]) + "\n", "utf-8")
+        except OSError:
+            pass
+
     def _prepare_root(self):
         self.root.mkdir(parents=True, exist_ok=True)
+        notes = {"engine": "Mesa OpenGL-on-D3D12 DLLs (opengl32.dll, libgallium_wgl.dll, dxil.dll ...) are stored here.",
+                 "cache": "Translated shader cache. Mesa fills it while Minecraft runs.",
+                 "jre": "Private Java copy (links) that loads the engine DLLs. Built on the first translated launch."}
+        for sub, text in notes.items():
+            try:
+                (self.root / sub).mkdir(exist_ok=True)
+                note = self.root / sub / "README.txt"
+                if not note.exists():
+                    note.write_text(text + "\nSafe to delete: it is rebuilt automatically.\n", "utf-8")
+            except OSError:
+                pass
         if platform.system() == "Windows":
             try:
                 import ctypes
@@ -1711,22 +1734,41 @@ class Translation:
             pass
         raise RuntimeError("Could not unpack the .7z (need Windows tar.exe or 7-Zip). " + " ".join(errors)[:200])
 
+    @staticmethod
+    def _download_7zr(dest):
+        """Official stand-alone 7-Zip console extractor (about 600 KB) - used when Windows tar.exe cannot read .7z."""
+        with http_get("https://www.7-zip.org/a/7zr.exe", stream=True, timeout=60) as r:
+            r.raise_for_status()
+            with open(dest, "wb") as f:
+                for chunk in r.iter_content(1 << 16):
+                    f.write(chunk)
+
     def _download_mesa(self, eng, status=None):
         """Last resort: take the Mesa GLon12 files from the public mesa-dist-win release (x64 build)."""
         if _host_arch() not in ("x64", "AMD64", "x86_64", "amd64"):
             raise RuntimeError(f"No public Mesa build for {_host_arch()}")
         r = http_get(MESA_LATEST)
         r.raise_for_status()
-        assets = r.json().get("assets", [])
-        asset = next((a for a in assets if re.search(r"release-msvc\.7z$", a["name"])), None)
-        if not asset:
-            raise RuntimeError("mesa-dist-win has no msvc release archive")
+        rel = r.json()
+        assets = [a for a in rel.get("assets", []) if a["name"].lower().endswith((".7z", ".zip"))]
+        names = ", ".join(a["name"] for a in assets) or "none"
+        self.tlog(f"mesa release {rel.get('tag_name')}: assets = {names}")
+
+        def score(a):                                   # prefer 'release' + 'msvc', never debug / development / pdb
+            n = a["name"].lower()
+            if any(bad in n for bad in ("debug", "devel", "pdb", "arm", "x86.", "-x86", "mingw")) and "msvc" not in n:
+                return -1
+            return (3 if "release" in n else 0) + (2 if "msvc" in n else 0) - (5 if any(b in n for b in ("debug", "devel", "pdb")) else 0)
+        asset = max(assets, key=score, default=None)
+        if not asset or score(asset) < 1:
+            raise RuntimeError(f"no usable Mesa archive in release (assets: {names})")
         work = self.root / "download"
         rmtree_safe(work)
         work.mkdir(parents=True)
         try:
             if status:
                 status(f"Downloading Mesa D3D12 engine ({asset['size'] // 1_000_000} MB)...")
+            self.tlog(f"downloading {asset['name']} ({asset['size']} bytes)")
             arc = work / asset["name"]
             with http_get(asset["browser_download_url"], stream=True, timeout=60) as resp:
                 resp.raise_for_status()
@@ -1735,15 +1777,33 @@ class Translation:
                         f.write(chunk)
             if status:
                 status("Unpacking engine...")
-            self._extract_7z(arc, work / "x")
-            x64 = next((d for d in (work / "x").rglob("*") if d.is_dir() and d.name.lower() == "x64"
-                        and (d / "opengl32.dll").is_file()), None)
-            if not x64:
-                raise RuntimeError("x64/opengl32.dll not found inside the Mesa archive")
-            for name in ENGINE_FILES:
-                src = next((p for p in x64.rglob(name) if p.is_file()), None)
-                if src:
-                    shutil.copyfile(src, eng / name)
+            out = work / "x"
+            if arc.suffix.lower() == ".zip":
+                with zipfile.ZipFile(arc) as z:
+                    z.extractall(out)
+            else:
+                try:
+                    self._extract_7z(arc, out)
+                except RuntimeError as first:
+                    self.tlog(f"extract failed ({first}); trying stand-alone 7zr.exe")
+                    exe = work / "7zr.exe"
+                    self._download_7zr(exe)
+                    res = subprocess.run([str(exe), "x", "-y", f"-o{out}", str(arc)], capture_output=True, timeout=300,
+                                         creationflags=NO_WINDOW)
+                    if res.returncode != 0:
+                        raise RuntimeError(f"7zr failed: {res.stderr.decode('utf-8', 'replace')[-150:]}") from first
+            found = {}
+            for name in ENGINE_FILES:                   # prefer files inside an x64 folder, any depth
+                hits = sorted((p for p in out.rglob(name) if p.is_file()),
+                              key=lambda p: (0 if any(part.lower() == "x64" for part in p.parts) else 1, len(p.parts)))
+                if hits:
+                    found[name] = hits[0]
+            if "opengl32.dll" not in found:
+                raise RuntimeError("opengl32.dll not found inside the Mesa archive")
+            for name, src in found.items():
+                shutil.copyfile(src, eng / name)
+            self.tlog(f"copied {', '.join(sorted(found))}; not in archive: "
+                      f"{', '.join(n for n in ENGINE_FILES if n not in found) or 'none'}")
         finally:
             rmtree_safe(work)
 
@@ -1778,11 +1838,13 @@ class Translation:
                 self._download_engine_file(repo, "HEAD", item, eng / item["path"].split("/")[-1])
         except Exception as exc:                   # noqa: BLE001
             reasons.append(f"{repo}: {exc}")
+            self.tlog(f"repo engine/ download failed: {exc}")
         if self.engine_missing():
             try:
                 self._download_mesa(eng, status)
             except Exception as exc:               # noqa: BLE001
                 reasons.append(f"Mesa: {exc}")
+                self.tlog(f"mesa download failed: {exc}")
         missing = self.engine_missing()
         if missing:
             self._update_state(engine_fail={"time": time.time(), "reason": " | ".join(reasons)[:300] or "files missing"})
@@ -1794,11 +1856,13 @@ class Translation:
         """Background start-up job (Windows + D3D12 GPU): creates the folder, fetches the engine, builds the shadow JRE
         so the FIRST game start is already translated. Safe to call repeatedly; never raises."""
         try:
-            if not self.supported() or self.mode() == "OpenGL" or not self.d3d12_available():
+            if not self.supported() or self.mode() == "OpenGL":
                 return False
             self._prepare_root()
             self._write_readme()
+            self.tlog(f"warm: mode={self.mode()} d3d12_detected={self.d3d12_available()}")
             missing = self.ensure_engine(status)
+            self.tlog("warm: engine ready" if not missing else f"warm: still missing {', '.join(missing)}")
             return not missing
         except Exception:                           # noqa: BLE001
             return False
