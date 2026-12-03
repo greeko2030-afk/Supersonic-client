@@ -1482,6 +1482,7 @@ def gh_fetch_direct(repo, path, dest, etag=None, ref="HEAD"):
 TRANSLATION_STATE = APP_DIR / "translation.json"
 ENGINE_REQUIRED = ("opengl32.dll", "libgallium_wgl.dll")        # without these Mesa cannot start
 ENGINE_FILES = ENGINE_REQUIRED + ("dxil.dll", "libglapi.dll", "libEGL.dll", "libGLESv1_CM.dll", "libGLESv2.dll")
+ENGINE_SOURCE_FILE = "engine-source.json"     # which single source (bundled / repo / Mesa release) the engine files came from
 TRANSLATION_MODES = ("Auto", "OpenGL", "D3D12")
 TRANSLATION_FOLDERS = ("Hidden Folder (Default)", "Visible Folder")
 FILE_ATTRIBUTE_HIDDEN = 0x2
@@ -1537,7 +1538,7 @@ def _dir_link(link, target):
             return
     except (OSError, subprocess.SubprocessError):
         pass
-    shutil.copytree(target, link, symlinks=False)
+    shutil.copytree(target, link, symlinks=False, ignore_dangling_symlinks=True)
 
 
 def _pe_machine(path):
@@ -1557,6 +1558,138 @@ def _host_arch():
     return {"amd64": "x64", "x86_64": "x64", "arm64": "arm64", "aarch64": "arm64"}.get(platform.machine().lower(), "x86")
 
 
+_PE_CACHE = {}
+
+
+def _pe_tables(path):
+    """(exports, imports) of a PE file: exports = set of names, imports = {dll_lower: set of names}. Reads only the
+    small header tables (not the whole 60 MB DLL). Returns None when the file is not a valid PE (for example a Git LFS
+    pointer or an HTML error page that was saved with a .dll name)."""
+    import struct
+    path = str(path)
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    key = (path, st.st_size, st.st_mtime_ns)
+    if key in _PE_CACHE:
+        return _PE_CACHE[key]
+    result = None
+    try:
+        with open(path, "rb") as f:
+            head = f.read(4096)
+            if head[:2] != b"MZ":
+                raise ValueError("not MZ")
+            pe = struct.unpack_from("<I", head, 0x3C)[0]
+            f.seek(pe)
+            hdr = f.read(24 + 240)
+            if hdr[:4] != b"PE\0\0":
+                raise ValueError("not PE")
+            nsec, = struct.unpack_from("<H", hdr, 6)
+            opt_size, = struct.unpack_from("<H", hdr, 20)
+            magic, = struct.unpack_from("<H", hdr, 24)
+            plus = magic == 0x20B
+            dd_off = 24 + (112 if plus else 96)
+            exp_rva, exp_size = struct.unpack_from("<II", hdr, dd_off)
+            imp_rva, imp_size = struct.unpack_from("<II", hdr, dd_off + 8)
+            f.seek(pe + 24 + opt_size)
+            sections = []
+            for _ in range(nsec):
+                s = f.read(40)
+                vsize, vaddr, rsize, raw = struct.unpack_from("<IIII", s, 8)
+                sections.append((vaddr, max(vsize, rsize), raw))
+
+            def off(rva):
+                for vaddr, size, raw in sections:
+                    if vaddr <= rva < vaddr + size:
+                        return raw + rva - vaddr
+                raise ValueError("bad rva")
+
+            def cstr(rva):
+                f.seek(off(rva))
+                buf = b""
+                while True:
+                    chunk = f.read(64)
+                    if not chunk:
+                        break
+                    i = chunk.find(b"\0")
+                    if i >= 0:
+                        return (buf + chunk[:i]).decode("latin-1")
+                    buf += chunk
+                return buf.decode("latin-1")
+
+            exports = set()
+            if exp_rva:
+                f.seek(off(exp_rva))
+                ed = f.read(40)
+                n_names, = struct.unpack_from("<I", ed, 24)
+                names_rva, = struct.unpack_from("<I", ed, 32)
+                f.seek(off(names_rva))
+                rvas = struct.unpack(f"<{n_names}I", f.read(4 * n_names)) if n_names else ()
+                exports = {cstr(r) for r in rvas}
+            imports = {}
+            if imp_rva:
+                pos = off(imp_rva)
+                step = 8 if plus else 4
+                while True:
+                    f.seek(pos)
+                    d = f.read(20)
+                    if len(d) < 20 or d == b"\0" * 20:
+                        break
+                    oft, _, _, name_rva, ft = struct.unpack("<IIIII", d)
+                    pos += 20
+                    names = set()
+                    thunk = oft or ft
+                    t = off(thunk)
+                    while True:
+                        f.seek(t)
+                        raw = f.read(step)
+                        val = int.from_bytes(raw, "little")
+                        if not val:
+                            break
+                        t += step
+                        if val >> (63 if plus else 31):
+                            names.add(f"#{val & 0xFFFF}")
+                        else:
+                            names.add(cstr((val & 0x7FFFFFFF) + 2))
+                            # cstr moved the file pointer: it is re-seeked at the top of the loop
+                    imports[cstr(name_rva).lower()] = names
+            result = (exports, imports)
+    except Exception:                                  # noqa: BLE001 - any parse problem = "not a usable DLL"
+        result = None
+    _PE_CACHE[key] = result
+    return result
+
+
+def _pe_version(path):
+    """'26.3.1' from the 'Mesa 26.3.1 (git-...)' string inside a Mesa DLL, or ''. Used only for log lines."""
+    try:
+        tail = b""
+        with open(path, "rb") as f:
+            while True:
+                chunk = f.read(1 << 22)
+                if not chunk:
+                    return ""
+                m = re.search(rb"Mesa (\d+\.\d+\.\d+) \(git-", tail + chunk)
+                if m:
+                    return m.group(1).decode()
+                tail = chunk[-64:]
+    except OSError:
+        return ""
+
+
+def _file_digest(path):
+    h = hashlib.sha1()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+ENGINE_LOCK = threading.RLock()      # ONE engine download / repair at a time (start-up job, Retry button, game start)
+TRANSLATION_FIX = 3                  # bump = forget an "Auto switched to OpenGL" result that an older, buggy version saved
+
+
 def d3d12_capable():
     """True when this Windows PC can create a Direct3D 12 device (feature level 11_0). Safe to call anywhere."""
     if platform.system() != "Windows":
@@ -1571,7 +1704,8 @@ def d3d12_capable():
         fn = ctypes.windll.d3d12.D3D12CreateDevice
         fn.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.POINTER(GUID), ctypes.c_void_p]
         fn.restype = ctypes.c_long
-        return fn(None, 0xB000, ctypes.byref(iid), None) == 0       # NULL out-pointer = capability check only
+        # With a NULL out-pointer D3D12CreateDevice only tests support: S_FALSE (1) means "supported", S_OK (0) also fine
+        return fn(None, 0xB000, ctypes.byref(iid), None) >= 0
     except Exception:
         return False
 
@@ -1674,8 +1808,8 @@ class Translation:
     def engine_failure(self):
         """{'time','reason'} when an engine download failed recently (no new attempt before the retry delay)."""
         fail = self._state().get("engine_fail")
-        if fail and time.time() - float(fail.get("time", 0)) < ENGINE_RETRY_SECONDS:
-            return fail
+        if fail and fail.get("v") == 2 and time.time() - float(fail.get("time", 0)) < ENGINE_RETRY_SECONDS:
+            return fail                                    # (entries from older versions are ignored: retry at once)
         return None
 
     def d3d12_available(self):
@@ -1695,8 +1829,51 @@ class Translation:
     def engine_dir(self):
         return self.root / "engine"
 
+    @staticmethod
+    def engine_issue(directory):
+        """'' when `directory` holds a COMPLETE, matching Mesa set (opengl32.dll + libgallium_wgl.dll + ...), otherwise
+        the reason. A set from two different sources / Mesa builds (old stub + new library) crashes Java at start."""
+        directory = Path(directory)
+        for name in ENGINE_REQUIRED:
+            p = directory / name
+            if not p.is_file() or p.stat().st_size < 1024:
+                return f"{name} missing"
+        stub, lib = _pe_tables(directory / "opengl32.dll"), _pe_tables(directory / "libgallium_wgl.dll")
+        if stub is None or lib is None:
+            return "opengl32.dll / libgallium_wgl.dll is not a valid DLL"
+        wanted = stub[1].get("libgallium_wgl.dll", set())
+        absent = sorted(n for n in wanted if not n.startswith("#") and n not in lib[0])
+        if absent:
+            return f"opengl32.dll does not match libgallium_wgl.dll (needs {', '.join(absent[:3])})"
+        a, b = _pe_machine(directory / "opengl32.dll"), _pe_machine(directory / "libgallium_wgl.dll")
+        if a != b:
+            return f"opengl32.dll is {a} but libgallium_wgl.dll is {b}"
+        return ""
+
+    def _legacy_mixed(self):
+        """Engine folders made by the OLD code: the app's own (older, partial) engine/ copy was laid over the downloaded
+        Mesa files at every start, giving old opengl32.dll + new libgallium_wgl.dll. Recognised by identical file sizes."""
+        eng = self.engine_dir()
+        if (eng / ENGINE_SOURCE_FILE).is_file():                       # written by the fixed code: trusted
+            return False
+        for src_dir in self._engine_sources():
+            if (src_dir / "libgallium_wgl.dll").is_file():             # a complete bundled set is not "partial"
+                continue
+            for name in ("opengl32.dll", "dxil.dll", "libEGL.dll", "libGLESv1_CM.dll"):
+                a, b = src_dir / name, eng / name
+                if a.is_file() and b.is_file() and a.stat().st_size == b.stat().st_size:
+                    return True
+        return False
+
     def engine_missing(self):
-        return [n for n in ENGINE_REQUIRED if not (self.engine_dir() / n).is_file()]
+        eng = self.engine_dir()
+        absent = [n for n in ENGINE_REQUIRED if not (eng / n).is_file()]
+        if absent:
+            return absent
+        issue = self.engine_issue(eng)
+        if not issue and self._legacy_mixed():
+            issue = "files come from two different Mesa builds"
+        return [issue] if issue else []
 
     def engine_signature(self):
         parts = []
@@ -1822,19 +1999,29 @@ class Translation:
         asset = max(assets, key=score, default=None)
         if not asset or score(asset) < 1:
             raise RuntimeError(f"no usable Mesa archive in release (assets: {names})")
-        work = self.root / "download"
-        rmtree_safe(work)
+        # a PRIVATE work folder per call: two overlapping downloads used to delete / lock each other's archive (WinError 32)
+        work = self.root / "download" / uuid.uuid4().hex[:8]
         work.mkdir(parents=True)
         try:
             if status:
                 status("Downloading Mesa D3D12 engine (about 60 MB)...")
-            self.tlog(f"downloading {asset['name']} ({asset['size']} bytes)")
+            self.tlog(f"downloading {asset['name']}" + (f" ({asset['size']} bytes)" if asset.get("size") else ""))
             arc = work / asset["name"]
-            with http_get(asset["browser_download_url"], stream=True, timeout=60) as resp:
-                resp.raise_for_status()
-                with open(arc, "wb") as f:
-                    for chunk in resp.iter_content(1 << 20):
-                        f.write(chunk)
+            for attempt in (1, 2):
+                try:
+                    with http_get(asset["browser_download_url"], stream=True, timeout=60) as resp:
+                        resp.raise_for_status()
+                        expected = int(resp.headers.get("Content-Length") or 0)
+                        with open(arc, "wb") as f:
+                            for chunk in resp.iter_content(1 << 20):
+                                f.write(chunk)
+                    if expected and arc.stat().st_size != expected:
+                        raise IOError(f"download cut off ({arc.stat().st_size} of {expected} bytes)")
+                    break
+                except (requests.RequestException, IOError) as exc:
+                    if attempt == 2:
+                        raise
+                    self.tlog(f"mesa download attempt 1 failed ({exc}); trying again")
             if status:
                 status("Unpacking engine...")
             out = work / "x"
@@ -1862,49 +2049,129 @@ class Translation:
                 raise RuntimeError("opengl32.dll not found inside the Mesa archive")
             for name, src in found.items():
                 shutil.copyfile(src, eng / name)
-            self.tlog(f"copied {', '.join(sorted(found))}; not in archive: "
+            self.tlog(f"unpacked {', '.join(sorted(found))}; not in archive: "
                       f"{', '.join(n for n in ENGINE_FILES if n not in found) or 'none'}")
+            return tag
         finally:
             rmtree_safe(work)
+            try:
+                (self.root / "download").rmdir()               # only succeeds when no other download is running
+            except OSError:
+                pass
 
-    def ensure_engine(self, status=None, force=False):
-        """Fills the translation folder: bundled copy -> your GitHub repo (engine/) -> public Mesa build.
-        A failure is remembered (no network retry for a few hours) so launching never stalls on it.
-        Returns the list of still missing required files."""
+    def _install_set(self, src_dir, label):
+        """Puts ONE complete engine set (a folder that passed engine_issue) into the engine folder. All files of the set
+        are replaced together and engine files of any other set are removed, so the folder never mixes two builds."""
         eng = self.engine_dir()
         eng.mkdir(parents=True, exist_ok=True)
-        for src_dir in self._engine_sources():
-            for name in ENGINE_FILES:
-                src, dst = src_dir / name, eng / name
-                if src.is_file() and src.stat().st_size > 0 and not (dst.is_file() and dst.stat().st_size == src.stat().st_size):
-                    shutil.copyfile(src, dst)
-        if not self.engine_missing():
-            return []
-        if not force and self.engine_failure():
-            return self.engine_missing()
-        reasons = []
-        repo = str(self.cfg.get("engine_repo") or "greeko2030-afk/Supersonic-Client")
-        if status:
-            status("Downloading D3D12 translation engine...")
-        for name in [n for n in ENGINE_FILES if not (eng / n).is_file()]:
+        src_dir = Path(src_dir)
+        names = [n for n in ENGINE_FILES if (src_dir / n).is_file() and (src_dir / n).stat().st_size > 0]
+        for name in names:
+            dst = eng / name
+            if dst.is_file() and dst.stat().st_size == (src_dir / name).stat().st_size and \
+                    _file_digest(dst) == _file_digest(src_dir / name):
+                continue                                       # identical already (also avoids touching a loaded DLL)
+            tmp = eng / f"{name}.{uuid.uuid4().hex[:8]}.part"
             try:
-                state, _ = gh_fetch_direct(repo, f"engine/{name}", eng / name)
+                shutil.copyfile(src_dir / name, tmp)
+                os.replace(tmp, dst)
+            finally:
+                tmp.unlink(missing_ok=True)
+        for name in ENGINE_FILES:                              # leftovers of another set (e.g. an old libglapi.dll)
+            if name not in names and (eng / name).is_file():
+                try:
+                    (eng / name).unlink()
+                except OSError:
+                    pass
+        version = _pe_version(eng / "libgallium_wgl.dll")
+        try:
+            (eng / ENGINE_SOURCE_FILE).write_text(json.dumps({"source": label, "mesa": version, "files": names,
+                                                              "time": time.time()}), "utf-8")
+        except OSError:
+            pass
+        self.tlog(f"engine installed from {label} (Mesa {version or '?'}): {', '.join(names)}")
+
+    def _engine_from_repo(self, repo, stage):
+        """Fetch the engine/ folder of the GitHub repo into `stage` - used only when the repo holds a COMPLETE set."""
+        for name in ENGINE_REQUIRED:                           # the two files that decide it: ask for them first
+            state, _ = gh_fetch_direct(repo, f"engine/{name}", stage / name)
+            self.tlog(f"repo engine/{name}: {state}")
+            if state == "missing":
+                self.tlog("repo engine/ has no complete Mesa set - not used (this prevents old + new Mesa files mixing)")
+                return False
+        for name in (n for n in ENGINE_FILES if n not in ENGINE_REQUIRED):
+            try:
+                state, _ = gh_fetch_direct(repo, f"engine/{name}", stage / name)
                 self.tlog(f"repo engine/{name}: {state}")
-            except Exception as exc:               # noqa: BLE001
-                reasons.append(f"{repo}/{name}: {exc}")
+            except Exception as exc:                           # noqa: BLE001
                 self.tlog(f"repo engine/{name} download failed: {exc}")
-        if self.engine_missing():
+        issue = self.engine_issue(stage)
+        if issue:
+            self.tlog(f"repo engine/ rejected: {issue}")
+        return not issue
+
+    def ensure_engine(self, status=None, force=False):
+        """Fills the translation folder with ONE complete Mesa set: a working folder is left alone -> a complete bundled
+        set -> your GitHub repo (engine/, only when complete) -> public Mesa build. Never mixes files of two sources.
+        A failure is remembered (no network retry for a few hours) so launching never stalls on it.
+        Returns the list of still missing / unusable required files."""
+        with ENGINE_LOCK:                                      # start-up job, Retry button and game start never overlap
+            eng = self.engine_dir()
+            eng.mkdir(parents=True, exist_ok=True)
+            if not self.engine_missing():
+                return []
+            self.tlog(f"engine needs (re)building: {'; '.join(self.engine_missing())}")
+            for src_dir in self._engine_sources():
+                if not self.engine_issue(src_dir):
+                    try:
+                        self._install_set(src_dir, f"local:{src_dir}")
+                    except OSError as exc:
+                        self.tlog(f"could not copy local engine {src_dir}: {exc}")
+                        continue
+                    if not self.engine_missing():
+                        self._update_state(engine_fail=None)
+                        return []
+            if not force and self.engine_failure():
+                self.tlog("skipping download: it failed recently (Settings > Translation Engine > Download retries now)")
+                return self.engine_missing()
+            reasons = []
+            repo = str(self.cfg.get("engine_repo") or "greeko2030-afk/Supersonic-Client")
+            stage = self.root / "download" / f"stage-{uuid.uuid4().hex[:8]}"
+            stage.mkdir(parents=True, exist_ok=True)
             try:
-                self._download_mesa(eng, status)
-            except Exception as exc:               # noqa: BLE001
-                reasons.append(f"Mesa: {exc}")
-                self.tlog(f"mesa download failed: {exc}")
-        missing = self.engine_missing()
-        if missing:
-            self._update_state(engine_fail={"time": time.time(), "reason": " | ".join(reasons)[:300] or "files missing"})
-        else:
-            self._update_state(engine_fail=None)
-        return missing
+                if status:
+                    status("Downloading D3D12 translation engine...")
+                try:
+                    if self._engine_from_repo(repo, stage):
+                        self._install_set(stage, f"repo:{repo}")
+                except Exception as exc:                       # noqa: BLE001
+                    reasons.append(f"{repo}: {exc}")
+                    self.tlog(f"repo engine download failed: {exc}")
+                if self.engine_missing():
+                    rmtree_safe(stage)
+                    stage.mkdir(parents=True, exist_ok=True)
+                    try:
+                        tag = self._download_mesa(stage, status)
+                        issue = self.engine_issue(stage)
+                        if issue:
+                            raise RuntimeError(f"downloaded Mesa set is unusable: {issue}")
+                        self._install_set(stage, f"mesa-dist-win:{tag}")
+                    except Exception as exc:                   # noqa: BLE001
+                        reasons.append(f"Mesa: {exc}")
+                        self.tlog(f"mesa download failed: {exc}")
+            finally:
+                rmtree_safe(stage)
+                try:
+                    (self.root / "download").rmdir()
+                except OSError:
+                    pass
+            missing = self.engine_missing()
+            if missing:
+                self._update_state(engine_fail={"v": 2, "time": time.time(),
+                                                "reason": " | ".join(reasons)[:300] or "; ".join(missing)[:300]})
+            else:
+                self._update_state(engine_fail=None)
+            return missing
 
     def warm(self, status=None):
         """Background start-up job (Windows + D3D12 GPU): creates the folder, fetches the engine, builds the shadow JRE
@@ -1922,14 +2189,21 @@ class Translation:
             return False
 
     def _engine_now_or_later(self):
-        """Engine files are missing at launch time: copy bundled ones instantly, otherwise fetch in the background
-        (the game starts right away with OpenGL instead of waiting for a download)."""
-        eng = self.engine_dir()
-        for src_dir in self._engine_sources():
-            for name in ENGINE_FILES:
-                src, dst = src_dir / name, eng / name
-                if src.is_file() and src.stat().st_size > 0 and not dst.is_file():
-                    shutil.copyfile(src, dst)
+        """Engine files are missing at launch time: adopt a complete bundled set instantly, otherwise fetch in the
+        background (the game starts right away with OpenGL instead of waiting for a download)."""
+        if not ENGINE_LOCK.acquire(blocking=False):            # another thread is already installing / downloading
+            return self.engine_missing() or ["engine is being prepared"]
+        try:
+            for src_dir in self._engine_sources():
+                if not self.engine_issue(src_dir):
+                    try:
+                        self._install_set(src_dir, f"local:{src_dir}")
+                    except OSError:
+                        continue
+                    if not self.engine_missing():
+                        return []
+        finally:
+            ENGINE_LOCK.release()
         if self.engine_missing() and not self.engine_failure() and not getattr(self, "_bg_running", False):
             self._bg_running = True
 
@@ -1958,9 +2232,32 @@ class Translation:
         except OSError:
             shutil.copy2(src, dst)
 
-    def _shadow_jre(self, java_exe):
+    @staticmethod
+    def _java_home_of(java_exe):
+        """(real java executable, its Java home). `java` can be a stub (Oracle 'javapath', C:\\Windows\\System32\\java.exe)
+        whose parent folder is NOT a JRE; linking that would shadow half of Windows. Then ask Java where it lives."""
         java_exe = Path(java_exe).resolve()
         home = java_exe.parent.parent
+
+        def looks_like_jre(h):
+            lib = h / "lib"
+            return lib.is_dir() and any((lib / n).exists() for n in ("jvm.cfg", "modules", "rt.jar")) or (h / "jre").is_dir()
+        if looks_like_jre(home):
+            return java_exe, home
+        res = subprocess.run([str(java_exe), "-XshowSettings:properties", "-version"], capture_output=True, timeout=30,
+                             creationflags=NO_WINDOW)
+        text = (res.stdout + res.stderr).decode("utf-8", "replace")
+        m = re.search(r"^\s*java\.home\s*=\s*(.+?)\s*$", text, re.M)
+        if not m or not looks_like_jre(Path(m.group(1))):
+            raise RuntimeError(f"{java_exe} is not inside a Java installation")
+        home = Path(m.group(1))
+        real = home / "bin" / java_exe.name
+        if not real.is_file():
+            real = home / "bin" / "java.exe"
+        return real, home
+
+    def _shadow_jre(self, java_exe):
+        java_exe, home = self._java_home_of(java_exe)
         st = java_exe.stat()
         key = hashlib.sha1(f"{home}|{st.st_size}|{st.st_mtime_ns}".encode()).hexdigest()[:10]
         dst = self.root / "jre" / key
@@ -1986,7 +2283,11 @@ class Translation:
                 if os.path.lexists(target):
                     target.unlink()
                 self._link_file(src, target)
+        for name in ("opengl32.dll", "libgallium_wgl.dll"):
+            if not (dst / "bin" / name).is_file():
+                raise RuntimeError(f"{name} did not reach the private Java folder")
         marker.write_text(sig, "utf-8")
+        self.tlog(f"private Java built: {shadow_exe} (from {home})")
         return shadow_exe
 
     # -- decision ----------------------------------------------------------------------
@@ -2004,6 +2305,12 @@ class Translation:
             return f"Engine download failed ({fail.get('reason', '')[:90]}) - using OpenGL. Press Retry."
         return "Direct3D 12 detected - engine downloads in the background"
 
+    def _decide(self, text, plan=None):
+        """Remember WHY this launch is (not) translated - the Settings status / launcher log show it, engine.log keeps it."""
+        self.last_note = text
+        self.tlog(f"launch: {text}")
+        return plan
+
     def plan(self, java_exe, status=None):
         """Returns {'mode','java','env'} to run Minecraft through D3D12, or None for plain OpenGL (reason in last_note)."""
         self.last_note = ""
@@ -2015,50 +2322,66 @@ class Translation:
             self.last_note = "OpenGL selected"
             return None
         state = self._state()
+        if state.get("auto_off") and state.get("fix") != TRANSLATION_FIX:
+            self._update_state(auto_off=None, sig=None, time=None)       # saved by an older, buggy version: try again
+            state = self._state()
         if mode == "Auto" and state.get("auto_off") and state.get("sig") == self.engine_signature():
-            self.last_note = "D3D12 crashed earlier - Auto switched to OpenGL (choose D3D12 to retry)"
-            return None
+            return self._decide("D3D12 crashed earlier - Auto switched to OpenGL (choose D3D12 to retry)")
         if not self.d3d12_available():
-            self.last_note = "No Direct3D 12 capable GPU found - using OpenGL"
-            return None
+            return self._decide("No Direct3D 12 capable GPU found - using OpenGL")
         java = shutil.which(str(java_exe)) if not Path(str(java_exe)).is_absolute() else str(java_exe)
         if not java or not Path(java).is_file():
-            self.last_note = "Java executable not found - using OpenGL"
-            return None
-        try:
+            return self._decide("Java executable not found - using OpenGL")
+        if not ENGINE_LOCK.acquire(blocking=False):              # the start-up job / Retry button is downloading right now
+            return self._decide("Translation engine is downloading in the background - OpenGL this time")
+        try:                                                     # the engine files cannot change while the private Java is built
             self._prepare_root()
             missing = self.ensure_engine(status) if not self.engine_missing() else self._engine_now_or_later()
             if missing:
                 fail = self.engine_failure()
-                self.last_note = (f"Translation engine unavailable ({fail['reason'][:80]}) - using OpenGL" if fail else
-                                  "Translation engine is downloading in the background - OpenGL this time")
-                return None
+                return self._decide(f"Translation engine unavailable ({fail['reason'][:80]}) - using OpenGL" if fail else
+                                    "Translation engine is downloading in the background - OpenGL this time")
             arch = _pe_machine(self.engine_dir() / "opengl32.dll")
             if arch and arch != _host_arch():
-                self.last_note = f"Engine is {arch} but this PC is {_host_arch()} - using OpenGL"
-                return None
+                return self._decide(f"Engine is {arch} but this PC is {_host_arch()} - using OpenGL")
             if status:
                 status("Preparing D3D12 translation...")
             shadow = self._shadow_jre(java)
             self.cache_dir.mkdir(parents=True, exist_ok=True)
         except Exception as e:                   # noqa: BLE001 - never block the game because of the optional layer
-            self.last_note = f"Translation setup failed ({e}) - using OpenGL"
-            return None
+            return self._decide(f"Translation setup failed ({e}) - using OpenGL")
+        finally:
+            ENGINE_LOCK.release()
         env = {
             "GALLIUM_DRIVER": "d3d12",
             "MESA_SHADER_CACHE_DIR": str(self.cache_dir),
             "MESA_GLSL_CACHE_DIR": str(self.cache_dir),
             "MESA_SHADER_CACHE_MAX_SIZE": "1G",
         }
-        self.last_note = "Using OpenGL -> D3D12 translation"
-        return {"mode": "D3D12", "java": str(shadow), "env": env}
+        self.tlog(f"launch: java={shadow} engine={self.engine_signature()} "
+                  f"mesa={_pe_version(self.engine_dir() / 'libgallium_wgl.dll') or '?'}")
+        return self._decide("Using OpenGL -> D3D12 translation", {"mode": "D3D12", "java": str(shadow), "env": env})
+
+    def _log_crash_output(self):
+        """After an early crash while translating: copy the telling lines of the game output into engine.log."""
+        path = getattr(self, "game_log", None)
+        try:
+            lines = Path(path).read_text("utf-8", "replace").splitlines()[-400:] if path else []
+        except OSError:
+            return
+        key = re.compile(r"opengl|wgl|glfw|mesa|d3d12|dxil|gallium|unsatisfiedlink|dll|exception|error|fatal", re.I)
+        picked = [ln.strip()[:240] for ln in lines if key.search(ln)][-25:] or [ln.strip()[:240] for ln in lines[-10:]]
+        self.tlog("game crashed right after start while translating; output:")
+        for ln in picked:
+            self.tlog(f"    | {ln}")
 
     def record_launch(self, plan_used, crashed_early):
         """Called by the UI after a game run. An early crash while translating makes Auto fall back to OpenGL."""
         if not plan_used or not crashed_early:
             return False
+        self._log_crash_output()
         if self.mode() == "Auto":
-            self._save_state({"auto_off": True, "sig": self.engine_signature(), "time": time.time()})
+            self._save_state({"auto_off": True, "sig": self.engine_signature(), "time": time.time(), "fix": TRANSLATION_FIX})
             return True
         return False
 
@@ -2505,6 +2828,7 @@ class Launcher:
             cmd[0] = plan["java"]
             env = dict(os.environ, **plan["env"])
         status("Starting game...")
+        self.translation.game_log = inst.dir / "launcher_output.log"
         log = open(inst.dir / "launcher_output.log", "wb")
         proc = subprocess.Popen(cmd, cwd=str(inst.dir), stdout=log, stderr=subprocess.STDOUT,
                                 creationflags=NO_WINDOW, env=env)
