@@ -28,6 +28,18 @@ jobs:
           python -m pip install --upgrade pip
           pip install requests customtkinter minecraft-launcher-lib pyinstaller pillow psutil opencv-python-headless
 
+      - name: Check that every Python source is present and complete
+        shell: bash
+        run: |
+          # A truncated file (for example a paste into the GitHub web editor, which cuts at 100,000 characters)
+          # makes PyInstaller silently skip the module -> "No module named 'backend'" in the finished exe.
+          for f in main.py backend.py content.py intro.py logo_data.py; do
+            test -f "$f" || { echo "::error::$f is missing from the repository"; exit 1; }
+          done
+          python -m py_compile main.py backend.py content.py intro.py logo_data.py
+          tail -c 300 backend.py
+          grep -q "class Launcher" backend.py || { echo "::error::backend.py is incomplete"; exit 1; }
+
       - name: Ensure Engine Directory Exists
         run: |
           mkdir -p engine
@@ -35,11 +47,11 @@ jobs:
 
       - name: Build Python EXE (One-Dir for Installer)
         run: |
-          pyinstaller --noconfirm --onedir --windowed --name "SupersonicClient" --icon "assets/icon.ico" --add-data "engine;engine" main.py
+          pyinstaller --noconfirm --onedir --windowed --name "SupersonicClient" --paths . --hidden-import backend --hidden-import content --hidden-import intro --hidden-import logo_data --icon "assets/icon.ico" --add-data "engine;engine" main.py
 
       - name: Build Python EXE (One-File for Standalone)
         run: |
-          pyinstaller --noconfirm --onefile --windowed --name "Supersonic-Client" --icon "assets/icon.ico" --add-data "engine;engine" main.py
+          pyinstaller --noconfirm --onefile --windowed --name "Supersonic-Client" --paths . --hidden-import backend --hidden-import content --hidden-import intro --hidden-import logo_data --icon "assets/icon.ico" --add-data "engine;engine" main.py
 
       - name: Compile Inno Setup Installer
         uses: Minionguyjpro/Inno-Setup-Action@v1.2.2
