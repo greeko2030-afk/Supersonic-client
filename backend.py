@@ -1571,7 +1571,8 @@ def d3d12_capable():
         fn = ctypes.windll.d3d12.D3D12CreateDevice
         fn.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.POINTER(GUID), ctypes.c_void_p]
         fn.restype = ctypes.c_long
-        return fn(None, 0xB000, ctypes.byref(iid), None) == 0       # NULL out-pointer = capability check only
+        # With a NULL out-pointer D3D12CreateDevice only tests support: S_FALSE (1) means "supported", S_OK (0) also fine
+        return fn(None, 0xB000, ctypes.byref(iid), None) >= 0
     except Exception:
         return False
 
@@ -1674,8 +1675,8 @@ class Translation:
     def engine_failure(self):
         """{'time','reason'} when an engine download failed recently (no new attempt before the retry delay)."""
         fail = self._state().get("engine_fail")
-        if fail and time.time() - float(fail.get("time", 0)) < ENGINE_RETRY_SECONDS:
-            return fail
+        if fail and fail.get("v") == 2 and time.time() - float(fail.get("time", 0)) < ENGINE_RETRY_SECONDS:
+            return fail                                    # (entries from older versions are ignored: retry at once)
         return None
 
     def d3d12_available(self):
@@ -1881,6 +1882,7 @@ class Translation:
         if not self.engine_missing():
             return []
         if not force and self.engine_failure():
+            self.tlog("skipping download: it failed recently (Settings > Translation Engine > Download retries now)")
             return self.engine_missing()
         reasons = []
         repo = str(self.cfg.get("engine_repo") or "greeko2030-afk/Supersonic-Client")
@@ -1901,7 +1903,7 @@ class Translation:
                 self.tlog(f"mesa download failed: {exc}")
         missing = self.engine_missing()
         if missing:
-            self._update_state(engine_fail={"time": time.time(), "reason": " | ".join(reasons)[:300] or "files missing"})
+            self._update_state(engine_fail={"v": 2, "time": time.time(), "reason": " | ".join(reasons)[:300] or "files missing"})
         else:
             self._update_state(engine_fail=None)
         return missing
