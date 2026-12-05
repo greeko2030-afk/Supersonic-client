@@ -638,33 +638,22 @@ class AgentPanel(ctk.CTkFrame):
             self.pack_propagate(False)
         # bottom parts are packed first so they never get clipped on a small window; the chat takes what is left
         bar = ctk.CTkFrame(self, fg_color="transparent")
-        bar.pack(fill="x", padx=12 if not big else 16, pady=(0, 12), side="bottom")
-        self.entry = ctk.CTkEntry(bar, placeholder_text="Ask SS Agent...", height=46 if big else 36,
-                                  font=F(14 if big else 12))
+        bar.pack(fill="x", padx=12 if not big else 24, pady=(0, 14), side="bottom")
+        self.entry = ctk.CTkEntry(bar, placeholder_text="Ask SS Agent...", height=50 if big else 36,
+                                  font=F(15 if big else 12), corner_radius=14 if big else 8)
         self.entry.pack(side="left", fill="x", expand=True)
         self.entry.bind("<Return>", lambda e: self.send())
-        self.send_btn = button(bar, "➤", self.send, width=52 if big else 40, height=46 if big else 36)
+        self.send_btn = button(bar, "➤", self.send, width=56 if big else 40, height=50 if big else 36)
         self.send_btn.pack(side="left", padx=(6, 0))
         self.logs = label(self, "", 10, color=MUTED, anchor="w", justify="left", wraplength=270)
         if big:
-            quick = ctk.CTkFrame(self, fg_color="transparent")
-            quick.pack(fill="x", padx=16, pady=(0, 8), side="bottom")
-            button(quick, "🛠  Scan & Fix", app.run_scan, fg_color=PURPLE, hover_color="#6D28D9", height=32,
-                   width=140).pack(side="left")
-            button(quick, "🔎  Analyze crash (AI)", lambda: self.send(force_logs=True), height=32, width=190).pack(
-                side="left", padx=8)
-            button(quick, "Clear chat", self.clear, primary=False, height=32, width=100).pack(side="right")
             head = ctk.CTkFrame(self, fg_color="transparent")
-            head.pack(fill="x", padx=16, pady=(12, 4))
-            label(head, "", image=robot_img(52)).pack(side="left", padx=(0, 12))
-            titles = ctk.CTkFrame(head, fg_color="transparent")
-            titles.pack(side="left")
-            row = ctk.CTkFrame(titles, fg_color="transparent")
-            row.pack(anchor="w")
-            label(row, "SS AGENT (AI)", 16, "bold").pack(side="left")
-            label(row, " BETA ", 9, "bold", "white", fg_color=BLUE, corner_radius=5).pack(side="left", padx=8)
-            self.status = label(titles, "", 12, color=GREEN, anchor="w")
-            self.status.pack(anchor="w")
+            head.pack(fill="x", padx=24, pady=(14, 6))
+            label(head, "SS Agent", 18, "bold").pack(side="left")
+            label(head, " BETA ", 9, "bold", "white", fg_color=BLUE, corner_radius=5).pack(side="left", padx=8)
+            button(head, "New chat", self.clear, primary=False, height=30, width=100).pack(side="right")
+            self.status = label(head, "", 12, color=GREEN, anchor="e")
+            self.status.pack(side="right", padx=14)
         else:
             row = ctk.CTkFrame(self, fg_color="transparent")
             row.pack(fill="x", padx=16, side="bottom")
@@ -692,17 +681,20 @@ class AgentPanel(ctk.CTkFrame):
             self.status = label(self, "", 11, color=GREEN, anchor="w")
             self.status.pack(fill="x", padx=16, pady=(2, 6))
         self.status.bind("<Button-1>", lambda e: app.show("Settings"))
-        self.chat = ctk.CTkTextbox(self, height=120, fg_color=CARD2 if not big else "#0A1630", corner_radius=10,
-                                   font=F(15 if big else 12), wrap="word")
-        self.chat.pack(fill="both", expand=True, padx=12 if not big else 16, pady=(0, 8) if big else 0)
+        self.chat = ctk.CTkTextbox(self, height=120, fg_color=CARD2 if not big else BG, corner_radius=10,
+                                   font=F(16 if big else 12), wrap="word")
+        self.chat.pack(fill="both", expand=True, padx=12 if not big else 24, pady=(0, 10) if big else 0)
         self.chat.tag_config("me", foreground=CYAN)
         self.chat.tag_config("bot", foreground=GREEN)
-        self.chat.tag_config("msg", spacing3=6)
+        self.chat.tag_config("msg", spacing3=10 if big else 6)
+        self.chat.tag_config("dim", foreground=MUTED)
+        self._thinking = None
         self.welcome()
         self.refresh_logs()
         self.refresh_status()
 
     def welcome(self):
+        self._thinking = None
         self.chat.configure(state="normal")
         self.chat.delete("1.0", "end")
         self.chat.configure(state="disabled")
@@ -737,6 +729,17 @@ class AgentPanel(ctk.CTkFrame):
 
     def set_busy(self, flag):
         self.busy = flag
+        if self.big:
+            self.chat.configure(state="normal")
+            tb = self.chat._textbox
+            if self._thinking:                                  # remove the old "thinking" line
+                tb.delete(self._thinking, "end")
+                self._thinking = None
+            if flag:
+                self._thinking = tb.index("end-1c")
+                tb.insert("end", "SS Agent is thinking...\n", "dim")
+                tb.see("end")
+            self.chat.configure(state="disabled")
         self.send_btn.configure(state="disabled" if flag else "normal")
         self.refresh_status()
 
