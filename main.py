@@ -627,7 +627,7 @@ def make_pack_card(parent, app, pack, full=True, badge=None):
 # SS Agent panel (right column on Dashboard, full width on Agent page)
 # ----------------------------------------------------------------------------
 class AgentPanel(ctk.CTkFrame):
-    """SS Agent chat: right column on Dashboard (compact), full page on the Agent tab (big)."""
+    """SS Agent chat: right column on Dashboard (compact), full page on the Agent tab (big, like a normal AI chat)."""
 
     def __init__(self, parent, app, big=False):
         super().__init__(parent, fg_color=CARD, corner_radius=12, border_width=1, border_color=BORDER)
@@ -638,51 +638,87 @@ class AgentPanel(ctk.CTkFrame):
             self.pack_propagate(False)
         # bottom parts are packed first so they never get clipped on a small window; the chat takes what is left
         bar = ctk.CTkFrame(self, fg_color="transparent")
-        bar.pack(fill="x", padx=12, pady=(0, 12), side="bottom")
-        self.entry = ctk.CTkEntry(bar, placeholder_text="Ask SS Agent...", height=36)
+        bar.pack(fill="x", padx=12 if not big else 16, pady=(0, 12), side="bottom")
+        self.entry = ctk.CTkEntry(bar, placeholder_text="Ask SS Agent...", height=46 if big else 36,
+                                  font=F(14 if big else 12))
         self.entry.pack(side="left", fill="x", expand=True)
         self.entry.bind("<Return>", lambda e: self.send())
-        self.send_btn = button(bar, "➤", self.send, width=40, height=36)
+        self.send_btn = button(bar, "➤", self.send, width=52 if big else 40, height=46 if big else 36)
         self.send_btn.pack(side="left", padx=(6, 0))
         self.logs = label(self, "", 10, color=MUTED, anchor="w", justify="left", wraplength=270)
-        self.logs.pack(anchor="w", padx=16, pady=(2, 6), side="bottom")
-        row = ctk.CTkFrame(self, fg_color="transparent")
-        row.pack(fill="x", padx=16, side="bottom")
-        label(row, "Recent Logs", 12, "bold").pack(side="left")
-        ctk.CTkButton(row, text="View all", width=50, height=20, fg_color="transparent", hover=False, text_color=CYAN,
-                      font=F(11), command=lambda: app.show("Agent (AI)")).pack(side="right")
-        fix = card(self, fg_color=CARD2, corner_radius=10)
-        fix.pack(fill="x", padx=12, pady=8, side="bottom")
-        label(fix, "Crash Assistant", 12, "bold").pack(anchor="w", padx=12, pady=(8, 0))
-        label(fix, "Scan mods, or let the AI read your crash log", 10, color=MUTED).pack(anchor="w", padx=12)
-        button(fix, "🛠  Scan & Fix", app.run_scan, fg_color=PURPLE, hover_color="#6D28D9", height=30).pack(
-            fill="x", padx=12, pady=(8, 4))
-        button(fix, "🔎  Analyze crash (AI)", lambda: self.send(force_logs=True), height=30).pack(
-            fill="x", padx=12, pady=(0, 10))
-        head = ctk.CTkFrame(self, fg_color="transparent")
-        head.pack(fill="x", padx=16, pady=(14, 0))
-        label(head, "SS AGENT (AI)", 15, "bold").pack(side="left")
-        label(head, " BETA ", 9, "bold", "white", fg_color=BLUE, corner_radius=5).pack(side="left", padx=8)
-        label(self, "Your AI crash assistant", 11, color=MUTED).pack(anchor="w", padx=16)
-        bot = label(self, "", image=robot_img(150 if big else 96))
-        bot.pack(pady=(2, 0))
-        if (ASSETS / "agent.png").exists():
-            px = 130 if big else 90
-            bot.configure(image=ctk.CTkImage(Image.open(ASSETS / "agent.png"), size=(px, px)))
-        self.status = label(self, "", 11, color=GREEN, anchor="w")
-        self.status.pack(fill="x", padx=16, pady=(2, 6))
+        if big:
+            quick = ctk.CTkFrame(self, fg_color="transparent")
+            quick.pack(fill="x", padx=16, pady=(0, 8), side="bottom")
+            button(quick, "🛠  Scan & Fix", app.run_scan, fg_color=PURPLE, hover_color="#6D28D9", height=32,
+                   width=140).pack(side="left")
+            button(quick, "🔎  Analyze crash (AI)", lambda: self.send(force_logs=True), height=32, width=190).pack(
+                side="left", padx=8)
+            button(quick, "Clear chat", self.clear, primary=False, height=32, width=100).pack(side="right")
+            head = ctk.CTkFrame(self, fg_color="transparent")
+            head.pack(fill="x", padx=16, pady=(12, 4))
+            label(head, "", image=robot_img(52)).pack(side="left", padx=(0, 12))
+            titles = ctk.CTkFrame(head, fg_color="transparent")
+            titles.pack(side="left")
+            row = ctk.CTkFrame(titles, fg_color="transparent")
+            row.pack(anchor="w")
+            label(row, "SS AGENT (AI)", 16, "bold").pack(side="left")
+            label(row, " BETA ", 9, "bold", "white", fg_color=BLUE, corner_radius=5).pack(side="left", padx=8)
+            self.status = label(titles, "", 12, color=GREEN, anchor="w")
+            self.status.pack(anchor="w")
+        else:
+            row = ctk.CTkFrame(self, fg_color="transparent")
+            row.pack(fill="x", padx=16, side="bottom")
+            label(row, "Recent Logs", 12, "bold").pack(side="left")
+            ctk.CTkButton(row, text="View all", width=50, height=20, fg_color="transparent", hover=False,
+                          text_color=CYAN, font=F(11), command=lambda: app.show("Agent (AI)")).pack(side="right")
+            self.logs.pack(anchor="w", padx=16, pady=(2, 6), side="bottom")
+            fix = card(self, fg_color=CARD2, corner_radius=10)
+            fix.pack(fill="x", padx=12, pady=8, side="bottom")
+            label(fix, "Crash Assistant", 12, "bold").pack(anchor="w", padx=12, pady=(8, 0))
+            label(fix, "Scan mods, or let the AI read your crash log", 10, color=MUTED).pack(anchor="w", padx=12)
+            button(fix, "🛠  Scan & Fix", app.run_scan, fg_color=PURPLE, hover_color="#6D28D9", height=30).pack(
+                fill="x", padx=12, pady=(8, 4))
+            button(fix, "🔎  Analyze crash (AI)", lambda: self.send(force_logs=True), height=30).pack(
+                fill="x", padx=12, pady=(0, 10))
+            head = ctk.CTkFrame(self, fg_color="transparent")
+            head.pack(fill="x", padx=16, pady=(14, 0))
+            label(head, "SS AGENT (AI)", 15, "bold").pack(side="left")
+            label(head, " BETA ", 9, "bold", "white", fg_color=BLUE, corner_radius=5).pack(side="left", padx=8)
+            label(self, "Your AI crash assistant", 11, color=MUTED).pack(anchor="w", padx=16)
+            bot = label(self, "", image=robot_img(96))
+            bot.pack(pady=(2, 0))
+            if (ASSETS / "agent.png").exists():
+                bot.configure(image=ctk.CTkImage(Image.open(ASSETS / "agent.png"), size=(90, 90)))
+            self.status = label(self, "", 11, color=GREEN, anchor="w")
+            self.status.pack(fill="x", padx=16, pady=(2, 6))
         self.status.bind("<Button-1>", lambda e: app.show("Settings"))
-        self.chat = ctk.CTkTextbox(self, height=120, fg_color=CARD2, corner_radius=10, font=F(12), wrap="word")
-        self.chat.pack(fill="both", expand=True, padx=12)
-        self.say("", f"Hello {app.cfg.get('username')}! 👋\nI am SS Agent. I can:\n"
-                     "✓ Read crash logs and find the cause\n✓ Disable / remove the broken mod\n"
-                     "✓ Create shaders, data packs, resource packs\n✓ Tune RAM and performance\n\nAsk me anything!")
+        self.chat = ctk.CTkTextbox(self, height=120, fg_color=CARD2 if not big else "#0A1630", corner_radius=10,
+                                   font=F(15 if big else 12), wrap="word")
+        self.chat.pack(fill="both", expand=True, padx=12 if not big else 16, pady=(0, 8) if big else 0)
+        self.chat.tag_config("me", foreground=CYAN)
+        self.chat.tag_config("bot", foreground=GREEN)
+        self.chat.tag_config("msg", spacing3=6)
+        self.welcome()
         self.refresh_logs()
         self.refresh_status()
 
+    def welcome(self):
+        self.chat.configure(state="normal")
+        self.chat.delete("1.0", "end")
+        self.chat.configure(state="disabled")
+        self.say("", f"Hello {self.app.cfg.get('username')}! 👋\nI am SS Agent. I can:\n"
+                     "✓ Read crash logs and find the cause\n✓ Disable / remove the broken mod\n"
+                     "✓ Create shaders, data packs, resource packs\n✓ Tune RAM and performance\n\nAsk me anything!")
+
+    def clear(self):
+        self.app.ss_agent.reset()
+        self.welcome()
+
     def say(self, who, text):
         self.chat.configure(state="normal")
-        self.chat.insert("end", (f"{who}: " if who else "") + text + "\n\n")
+        if who:
+            self.chat.insert("end", f"{'You' if who == 'You' else 'SS Agent'}\n", "me" if who == "You" else "bot")
+        self.chat.insert("end", text.strip() + "\n\n", "msg")
         self.chat.see("end")
         self.chat.configure(state="disabled")
 
@@ -695,7 +731,7 @@ class AgentPanel(ctk.CTkFrame):
         if self.busy:
             self.status.configure(text="● Thinking...", text_color=CYAN)
         elif ai.ready():
-            self.status.configure(text=f"● {ai.provider} • {ai.current_model_text()[:30]}", text_color=GREEN)
+            self.status.configure(text=f"● {ai.provider} • {ai.current_model_text()[:40]}", text_color=GREEN)
         else:
             self.status.configure(text="○ Offline mode - add an API key (Settings)", text_color=AMBER)
 
