@@ -67,6 +67,9 @@ DEFAULTS = {
     "engine_repo": "greeko2030-afk/Supersonic-Client",
     # Intro video shown at start-up (downloaded once from this GitHub repo, see intro.py)
     "intro_enabled": True, "intro_repo": "greeko2030-afk/Supersonic-Client", "intro_path": "",
+    # SS Agent (AI crash assistant): provider = OpenRouter or Gemini, model "Auto" = detect the best one
+    "ai_provider": "OpenRouter", "ai_model": "Auto", "ai_max_tokens": 2048, "ai_send_logs": True,
+    "ai_openrouter_key": "", "ai_gemini_key": "",
 }
 
 
@@ -304,7 +307,8 @@ class Config:
         CONFIG_FILE.write_text(json.dumps(self.data, indent=2), "utf-8")
 
     def reset(self):
-        keep = {k: self.data.get(k) for k in ("username", "curseforge_key", "selected_instance", "servers")}
+        keep = {k: self.data.get(k) for k in ("username", "curseforge_key", "selected_instance", "servers",
+                                              "ai_openrouter_key", "ai_gemini_key")}
         self.data = json.loads(json.dumps(DEFAULTS))
         self.data.update(keep)
         self.save()
@@ -332,9 +336,25 @@ class Instance:
     def mods_dir(self):
         return self.dir / "mods"
 
-    def has_addon(self, name):
+    def addon_files(self, name):
+        """(enabled path, disabled path) of an installed addon, or (None, None). Disabled = <folder>_disabled."""
         info = self.addons.get(name)
-        return bool(info) and (self.dir / info.get("dir", "mods") / info["filename"]).exists()
+        if not info or not info.get("filename"):
+            return None, None
+        on = self.dir / info.get("dir", "mods") / info["filename"]
+        return on, on.parent.parent / (on.parent.name + "_disabled") / on.name
+
+    def addon_state(self, name):
+        """'on' (file in its folder), 'off' (moved to <folder>_disabled) or None (not installed)."""
+        on, off = self.addon_files(name)
+        if on is None:
+            return None
+        if on.exists():
+            return "on"
+        return "off" if off.exists() else None
+
+    def has_addon(self, name):
+        return self.addon_state(name) == "on"
 
 
 class InstanceManager:
@@ -2534,7 +2554,36 @@ class Launcher:
                                 creationflags=NO_WINDOW, env=env)
         proc.translation = plan["mode"] if plan else None     # read by the UI (crash fallback, log line)
         proc.translation_note = self.translation.last_note
+        if plan:
+            self.watch_translated(proc, inst.dir / "launcher_output.log")
         return proc
+
+    def watch_translated(self, proc, log_path, quiet_seconds=180):
+        """D3D12 can hang the GPU driver: the game then never shows a window and the PC may freeze.
+        When a translated game writes nothing for `quiet_seconds`, it is killed and Auto switches to OpenGL."""
+        def job():
+            last_size, last_change = -1, time.time()
+            while proc.poll() is None:
+                time.sleep(5)
+                try:
+                    size = Path(log_path).stat().st_size
+                except OSError:
+                    size = last_size
+                if size != last_size:
+                    last_size, last_change = size, time.time()
+                    continue
+                if time.time() - last_change > quiet_seconds:
+                    self.translation.tlog(f"game silent for {quiet_seconds}s with D3D12 - killed, Auto falls back to OpenGL")
+                    try:
+                        proc.kill()
+                    except OSError:
+                        pass
+                    self.translation.record_launch(True, True)
+                    with open(log_path, "ab") as f:
+                        f.write(b"\n[Supersonic] Killed: no output for "
+                                + str(quiet_seconds).encode() + b" s with D3D12 translation.\n")
+                    return
+        threading.Thread(target=job, daemon=True).start()
 
 
 # ----------------------------------------------------------------------------

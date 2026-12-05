@@ -3,6 +3,8 @@ import base64
 import hashlib
 import io
 import json
+import re
+import shutil
 import threading
 import time
 import webbrowser
@@ -13,6 +15,7 @@ from tkinter import filedialog, messagebox
 import customtkinter as ctk
 from PIL import Image, ImageDraw
 
+import ai_agent as AI
 import backend as B
 import content as C
 import intro
@@ -71,6 +74,7 @@ SHORT_DESC = {"Sodium": "Boosts FPS", "Iris Shaders": "Shaders Mod", "Lithium": 
               "Phosphor": "Lighting Engine", "FerriteCore": "Memory Usage", "Starlight": "Lighting Optimizer",
               "Entity Culling": "Optimized Entities", "ImmediatelyFast": "Performance Boost", "More Culling": "Extra Culling"}
 ESSENTIALS = [a[0] for a in ADDONS[:10]]
+CARD_H = 140                 # addon card height (toggle switch + button fit under the description)
 ADDON_TABS = ["All Addons", "Performance", "Visuals", "Gameplay", "Utility", "World Gen", "Libraries"]
 MC_VERSIONS = ["1.21.4", "1.21.1", "1.20.6", "1.20.4", "1.20.1", "1.19.4", "1.18.2", "1.16.5"]
 
@@ -620,55 +624,61 @@ def make_pack_card(parent, app, pack, full=True, badge=None):
 
 
 # ----------------------------------------------------------------------------
-# Agent panel (right column on Dashboard, full width on Agent page)
+# SS Agent panel (right column on Dashboard, full width on Agent page)
 # ----------------------------------------------------------------------------
 class AgentPanel(ctk.CTkFrame):
+    """SS Agent chat: right column on Dashboard (compact), full page on the Agent tab (big)."""
+
     def __init__(self, parent, app, big=False):
         super().__init__(parent, fg_color=CARD, corner_radius=12, border_width=1, border_color=BORDER)
-        self.app = app
+        self.app, self.big, self.busy = app, big, False
         app.panels.append(self)
         if not big:
             self.configure(width=290)
             self.pack_propagate(False)
-        head = ctk.CTkFrame(self, fg_color="transparent")
-        head.pack(fill="x", padx=16, pady=(14, 0))
-        label(head, "AGENT (AI)", 15, "bold").pack(side="left")
-        label(head, " BETA ", 9, "bold", "white", fg_color=BLUE, corner_radius=5).pack(side="left", padx=8)
-        label(self, "Your personal AI assistant", 11, color=MUTED).pack(anchor="w", padx=16)
-        bot = label(self, "", image=robot_img(150))
-        bot.pack(pady=(2, 0))
-        if (ASSETS / "agent.png").exists():
-            bot.configure(image=ctk.CTkImage(Image.open(ASSETS / "agent.png"), size=(130, 130)))
-        online = ctk.CTkFrame(self, fg_color="transparent")
-        online.pack(fill="x", padx=16, pady=(2, 6))
-        label(online, "●", 12, color=GREEN).pack(side="left")
-        label(online, "  Agent Online", 12, color=TXT).pack(side="left")
-        label(online, "⌄", 12, color=MUTED).pack(side="right")
-        self.chat = ctk.CTkTextbox(self, height=400 if big else 150, fg_color=CARD2, corner_radius=10,
-                                   font=F(12), wrap="word")
-        self.chat.pack(fill="both" if big else "x", expand=big, padx=12)
-        self.say("", f"Hello {app.cfg.get('username')}! 👋\nI am your Supersonic Agent. I can help you:\n"
-                     "✓ Auto fix errors\n✓ Optimize performance\n✓ Detect crashes\n✓ Suggest solutions\n\nAsk me anything!")
-        fix = card(self, fg_color=CARD2, corner_radius=10)
-        fix.pack(fill="x", padx=12, pady=8)
-        label(fix, "Auto Fix (One Click)", 12, "bold").pack(anchor="w", padx=12, pady=(8, 0))
-        label(fix, "Detect and fix common issues", 10, color=MUTED).pack(anchor="w", padx=12)
-        button(fix, "🛠  Scan & Fix", app.run_scan, fg_color=PURPLE, hover_color="#6D28D9").pack(
-            fill="x", padx=12, pady=10)
+        # bottom parts are packed first so they never get clipped on a small window; the chat takes what is left
+        bar = ctk.CTkFrame(self, fg_color="transparent")
+        bar.pack(fill="x", padx=12, pady=(0, 12), side="bottom")
+        self.entry = ctk.CTkEntry(bar, placeholder_text="Ask SS Agent...", height=36)
+        self.entry.pack(side="left", fill="x", expand=True)
+        self.entry.bind("<Return>", lambda e: self.send())
+        self.send_btn = button(bar, "➤", self.send, width=40, height=36)
+        self.send_btn.pack(side="left", padx=(6, 0))
+        self.logs = label(self, "", 10, color=MUTED, anchor="w", justify="left", wraplength=270)
+        self.logs.pack(anchor="w", padx=16, pady=(2, 6), side="bottom")
         row = ctk.CTkFrame(self, fg_color="transparent")
-        row.pack(fill="x", padx=16)
+        row.pack(fill="x", padx=16, side="bottom")
         label(row, "Recent Logs", 12, "bold").pack(side="left")
         ctk.CTkButton(row, text="View all", width=50, height=20, fg_color="transparent", hover=False, text_color=CYAN,
                       font=F(11), command=lambda: app.show("Agent (AI)")).pack(side="right")
-        self.logs = label(self, "", 10, color=MUTED, anchor="w", justify="left", wraplength=270)
-        self.logs.pack(anchor="w", padx=16, pady=(2, 6))
-        bar = ctk.CTkFrame(self, fg_color="transparent")
-        bar.pack(fill="x", padx=12, pady=(0, 12), side="bottom")
-        self.entry = ctk.CTkEntry(bar, placeholder_text="Ask the Agent...", height=36)
-        self.entry.pack(side="left", fill="x", expand=True)
-        self.entry.bind("<Return>", lambda e: self.send())
-        button(bar, "➤", self.send, width=40, height=36).pack(side="left", padx=(6, 0))
+        fix = card(self, fg_color=CARD2, corner_radius=10)
+        fix.pack(fill="x", padx=12, pady=8, side="bottom")
+        label(fix, "Crash Assistant", 12, "bold").pack(anchor="w", padx=12, pady=(8, 0))
+        label(fix, "Scan mods, or let the AI read your crash log", 10, color=MUTED).pack(anchor="w", padx=12)
+        button(fix, "🛠  Scan & Fix", app.run_scan, fg_color=PURPLE, hover_color="#6D28D9", height=30).pack(
+            fill="x", padx=12, pady=(8, 4))
+        button(fix, "🔎  Analyze crash (AI)", lambda: self.send(force_logs=True), height=30).pack(
+            fill="x", padx=12, pady=(0, 10))
+        head = ctk.CTkFrame(self, fg_color="transparent")
+        head.pack(fill="x", padx=16, pady=(14, 0))
+        label(head, "SS AGENT (AI)", 15, "bold").pack(side="left")
+        label(head, " BETA ", 9, "bold", "white", fg_color=BLUE, corner_radius=5).pack(side="left", padx=8)
+        label(self, "Your AI crash assistant", 11, color=MUTED).pack(anchor="w", padx=16)
+        bot = label(self, "", image=robot_img(150 if big else 96))
+        bot.pack(pady=(2, 0))
+        if (ASSETS / "agent.png").exists():
+            px = 130 if big else 90
+            bot.configure(image=ctk.CTkImage(Image.open(ASSETS / "agent.png"), size=(px, px)))
+        self.status = label(self, "", 11, color=GREEN, anchor="w")
+        self.status.pack(fill="x", padx=16, pady=(2, 6))
+        self.status.bind("<Button-1>", lambda e: app.show("Settings"))
+        self.chat = ctk.CTkTextbox(self, height=120, fg_color=CARD2, corner_radius=10, font=F(12), wrap="word")
+        self.chat.pack(fill="both", expand=True, padx=12)
+        self.say("", f"Hello {app.cfg.get('username')}! 👋\nI am SS Agent. I can:\n"
+                     "✓ Read crash logs and find the cause\n✓ Disable / remove the broken mod\n"
+                     "✓ Create shaders, data packs, resource packs\n✓ Tune RAM and performance\n\nAsk me anything!")
         self.refresh_logs()
+        self.refresh_status()
 
     def say(self, who, text):
         self.chat.configure(state="normal")
@@ -680,19 +690,29 @@ class AgentPanel(ctk.CTkFrame):
         lines = [f"[{t}] {m} ✓" for t, m in self.app.logs[-4:]][::-1]
         self.logs.configure(text="\n".join(lines) or "No activity yet.")
 
-    def send(self):
-        msg = self.entry.get().strip()
-        if not msg:
-            return
-        self.entry.delete(0, "end")
-        self.say("You", msg)
+    def refresh_status(self):
+        ai = self.app.ss_agent.ai
+        if self.busy:
+            self.status.configure(text="● Thinking...", text_color=CYAN)
+        elif ai.ready():
+            self.status.configure(text=f"● {ai.provider} • {ai.current_model_text()[:30]}", text_color=GREEN)
+        else:
+            self.status.configure(text="○ Offline mode - add an API key (Settings)", text_color=AMBER)
 
-        def work():
-            text, action = self.app.agent.respond(msg)
-            self.app.ui(self.app.say_all, text)
-            if action:
-                self.app.ui(self.app.run_action, action)
-        self.app.bg(work)
+    def set_busy(self, flag):
+        self.busy = flag
+        self.send_btn.configure(state="disabled" if flag else "normal")
+        self.refresh_status()
+
+    def send(self, force_logs=False):
+        msg = self.entry.get().strip()
+        if not msg and not force_logs:
+            return
+        if self.app.agent_busy:
+            return self.app.toast("SS Agent is still thinking...", AMBER)
+        self.entry.delete(0, "end")
+        self.say("You", msg or "Analyze my latest crash")
+        self.app.ask_agent(msg, force_logs)
 
 
 # ----------------------------------------------------------------------------
@@ -706,12 +726,15 @@ class DashboardPage(Page):
         self.mini = {}
         self.packs_loaded = False
         self._job = None
-        left = ctk.CTkFrame(self, fg_color="transparent")
+        self.mod_items, self.mod_tiles, self.mod_total, self.mod_token = [], [], 0, 0
+        self.mod_query, self.mods_loaded, self.mod_key = "", False, None
+        self.pack_page, self.pack_total = 0, 0
+        left = ctk.CTkScrollableFrame(self, fg_color="transparent")          # the whole dashboard scrolls
         left.grid(row=0, column=0, sticky="nsew", padx=(0, 12))
         left.grid_columnconfigure(0, weight=1)
-        left.grid_rowconfigure(2, weight=1)
         self.build_hero(left)
         self.build_addons(left)
+        self.build_mods(left)
         self.build_packs(left)
         self.build_stats(left)
         AgentPanel(self, app).grid(row=0, column=1, sticky="ns")
@@ -780,9 +803,107 @@ class DashboardPage(Page):
                 w.bind("<Button-1>", lambda e, n=name: self.app.install_addons([n]))
             self.mini[name] = st
 
+    PACKS_PER_PAGE = 6
+
+    def build_mods(self, parent):
+        """Every Modrinth mod that fits the selected instance: popular first, search, 'Load more' pages through all."""
+        box = card(parent)
+        box.grid(row=2, column=0, sticky="ew", pady=(0, 12))
+        head = ctk.CTkFrame(box, fg_color="transparent")
+        head.pack(fill="x", padx=16, pady=(12, 6))
+        label(head, "🧩", 22, color=CYAN).pack(side="left", padx=(0, 10))
+        titles = ctk.CTkFrame(head, fg_color="transparent")
+        titles.pack(side="left")
+        label(titles, "ALL MODRINTH MODS", 14, "bold").pack(anchor="w")
+        self.mods_sub = label(titles, "Loading...", 11, color=MUTED)
+        self.mods_sub.pack(anchor="w")
+        button(head, "Search", lambda: self.search_mods(), width=80, height=32).pack(side="right")
+        self.mod_search = ctk.CTkEntry(head, placeholder_text="Search all Modrinth mods...", height=32, width=240)
+        self.mod_search.pack(side="right", padx=8)
+        self.mod_search.bind("<Return>", lambda e: self.search_mods())
+        self.mod_grid = ctk.CTkFrame(box, fg_color="transparent")
+        self.mod_grid.pack(fill="x", padx=12, pady=(0, 6))
+        for c in range(5):
+            self.mod_grid.grid_columnconfigure(c, weight=1, uniform="m")
+        self.more_btn = button(box, "Load more mods", lambda: self.load_mods(), primary=False, height=32, width=160)
+        self.more_btn.pack(pady=(0, 12))
+
+    def search_mods(self):
+        self.mod_query = self.mod_search.get().strip()
+        self.load_mods(reset=True)
+
+    def load_mods(self, reset=False):
+        inst = self.app.inst
+        if reset:
+            self.mod_items, self.mod_tiles = [], []
+            for w in self.mod_grid.winfo_children():
+                w.destroy()
+        self.mod_key = (inst.name, inst.mc, inst.loader)
+        offset, query = len(self.mod_items), self.mod_query
+        self.mod_token += 1
+        token = self.mod_token
+        self.more_btn.configure(state="disabled", text="Loading...")
+
+        def work():
+            try:
+                items, total = self.app.mr.search(query, "mod", version=inst.mc, loader=inst.loader,
+                                                  sort="relevance" if query else "downloads", offset=offset, limit=15)
+            except Exception as exc:                                 # noqa: BLE001
+                self.app.ui(self.mods_failed, token, str(exc))
+                return
+            self.app.ui(self.show_mods, token, items, total)
+        self.app.bg(work)
+
+    def mods_failed(self, token, msg):
+        if token == self.mod_token:
+            self.mods_sub.configure(text=f"Modrinth offline: {msg[:60]}", text_color=AMBER)
+            self.more_btn.configure(state="normal", text="Try again")
+
+    def show_mods(self, token, items, total):
+        if token != self.mod_token:
+            return
+        inst = self.app.inst
+        self.mod_total = total
+        start = len(self.mod_items)
+        self.mod_items += items
+        for n, item in enumerate(items, start):
+            c = card(self.mod_grid, corner_radius=10, height=72, fg_color=CARD2)
+            c.grid(row=n // 5, column=n % 5, sticky="ew", padx=4, pady=4)
+            ic = label(c, "🧩", 16, width=38, height=38, fg_color=CARD, corner_radius=9)
+            ic.place(x=10, y=14)
+            if item.get("icon"):
+                self.app.images.load(item["icon"], (38, 38), ic)
+            label(c, item["title"][:16], 12, "bold", anchor="w").place(x=56, y=8)
+            label(c, f"⬇ {B.fmt_num(item['downloads'])} • {item['author'][:12]}", 10, color=MUTED, anchor="w").place(x=56, y=28)
+            st = label(c, "", 10, "bold", anchor="w")
+            st.place(x=56, y=46)
+            for w in (c, ic, st):
+                w.bind("<Button-1>", lambda e, it=item: self.pick_mod(it))
+            self.mod_tiles.append((item, st))
+        self.refresh_mod_tiles()
+        what = f"matching '{self.mod_query}'" if self.mod_query else f"for {inst.mc} {inst.loader.title()}"
+        self.mods_sub.configure(text=f"{len(self.mod_items)} of {B.fmt_num(total)} mods {what} • click to install, "
+                                     "manage on the Addons page", text_color=MUTED)
+        more = len(self.mod_items) < total and bool(items)
+        self.more_btn.configure(state="normal" if more else "disabled",
+                                text="Load more mods" if more else "That's all of them")
+
+    def refresh_mod_tiles(self):
+        inst = self.app.inst
+        for item, st in self.mod_tiles:
+            state = inst.addon_state(item["title"])
+            st.configure(text={"on": "✓ Installed", "off": "⏸ Disabled"}.get(state, "Click to install"),
+                         text_color=GREEN if state == "on" else AMBER if state == "off" else MUTED)
+
+    def pick_mod(self, item):
+        if self.app.inst.addon_state(item["title"]) is None:
+            self.app.install_item(item)
+        else:
+            self.app.toast(f"{item['title']} is installed - switch it off or remove it on the Addons page.", AMBER)
+
     def build_packs(self, parent):
         box = card(parent)
-        box.grid(row=2, column=0, sticky="nsew", pady=(0, 12))
+        box.grid(row=3, column=0, sticky="ew", pady=(0, 12))
         head = ctk.CTkFrame(box, fg_color="transparent")
         head.pack(fill="x", padx=16, pady=(12, 4))
         label(head, "📦", 22, color=CYAN).pack(side="left", padx=(0, 10))
@@ -791,13 +912,15 @@ class DashboardPage(Page):
         label(titles, "MODPACKS", 14, "bold").pack(anchor="w")
         label(titles, "Choose. Download. Play.", 11, color=MUTED).pack(anchor="w")
         button(head, "Browse All", lambda: self.app.show("Modpacks"), primary=False, width=110).pack(side="right")
+        self.pack_info = label(head, "", 11, color=MUTED)
+        self.pack_info.pack(side="right", padx=12)
         self.pack_row = ctk.CTkFrame(box, fg_color="transparent")
-        self.pack_row.pack(fill="both", expand=True, padx=12, pady=(0, 10))
+        self.pack_row.pack(fill="x", padx=12, pady=(0, 10))
         label(self.pack_row, "Loading modpacks from Modrinth...", 12, color=MUTED).pack(pady=30)
 
     def build_stats(self, parent):
         row = ctk.CTkFrame(parent, fg_color="transparent")
-        row.grid(row=3, column=0, sticky="ew")
+        row.grid(row=4, column=0, sticky="ew")
         row.grid_columnconfigure((0, 1, 2), weight=1, uniform="s")
         self.stat = {}
         for i, (key, title, color) in enumerate((("ram", "RAM Usage", BLUE), ("fps", "FPS Boost", GREEN),
@@ -821,6 +944,11 @@ class DashboardPage(Page):
         self.inst_var.set(f"{self.app.inst.name} ({self.app.inst.mc})")
         self.refresh_chips()
         self.refresh_addons()
+        self.refresh_mod_tiles()
+        inst = self.app.inst
+        if not self.mods_loaded or self.mod_key != (inst.name, inst.mc, inst.loader):
+            self.mods_loaded = True
+            self.load_mods(reset=True)
         if not self.packs_loaded:
             self.packs_loaded = True
             self.app.bg(self.load_packs)
@@ -832,6 +960,7 @@ class DashboardPage(Page):
     def select_instance(self, shown):
         self.app.cfg.set("selected_instance", self.inst_labels.get(shown, shown))
         self.refresh_chips()
+        self.load_mods(reset=True)                      # the mod list depends on the instance's version and loader
         self.app.refresh_addon_views()
         self.app.warm_instance()
 
@@ -852,37 +981,45 @@ class DashboardPage(Page):
 
     def refresh_addons(self):
         inst = self.app.inst
+        self.refresh_mod_tiles()
         for name, st in self.mini.items():
-            ok = inst.has_addon(name)
-            st.configure(text="✓ Installed" if ok else "Click to install", text_color=GREEN if ok else MUTED)
+            state = inst.addon_state(name)
+            st.configure(text={"on": "✓ Installed", "off": "⏸ Disabled"}.get(state, "Click to install"),
+                         text_color=GREEN if state == "on" else AMBER if state == "off" else MUTED)
 
     def set_status(self, text, color=GREEN):
         self.status.configure(text=text[:42], text_color=color)
 
-    def load_packs(self):
+    def load_packs(self, page=0):
+        n = self.PACKS_PER_PAGE
         try:
-            packs, _ = self.app.mr.search(sort="downloads", limit=12)
+            packs, total = self.app.mr.search(sort="downloads", offset=page * n, limit=n)
         except Exception as e:
             self.app.ui(self.set_status, f"Modrinth offline: {e}", AMBER)
             self.packs_loaded = False
             return
-        self.app.ui(self.render_packs, packs)
+        self.app.ui(self.render_packs, packs, page, total)
 
-    def render_packs(self, packs=None):
-        if packs is not None:
-            self.all_packs, self.pack_offset = packs, 0
-        else:                                           # arrow button: show the next six modpacks
-            self.pack_offset = 0 if self.pack_offset + 6 >= len(self.all_packs) else self.pack_offset + 6
+    def turn_page(self, step):
+        pages = max(1, -(-self.pack_total // self.PACKS_PER_PAGE))
+        self.app.bg(lambda: self.load_packs((self.pack_page + step) % pages))
+
+    def render_packs(self, packs, page, total):
+        self.pack_page, self.pack_total = page, total
+        pages = max(1, -(-total // self.PACKS_PER_PAGE))
+        self.pack_info.configure(text=f"Page {page + 1} / {pages}  •  {B.fmt_num(total)} modpacks")
         for w in self.pack_row.winfo_children():
             w.destroy()
-        shown = self.all_packs[self.pack_offset:self.pack_offset + 6]
-        for i, p in enumerate(shown):
-            self.pack_row.grid_columnconfigure(i, weight=1, uniform="p")
-            make_pack_card(self.pack_row, self.app, p, full=False).grid(row=0, column=i, sticky="nsew", padx=4)
-        if len(self.all_packs) > 6:
-            self.pack_row.grid_columnconfigure(6, weight=0)
-            ctk.CTkButton(self.pack_row, text="›", width=26, height=26, corner_radius=13, fg_color=CARD2,
-                          hover_color=BORDER, font=F(16, "bold"), command=self.render_packs).grid(row=0, column=6, padx=(4, 0))
+        self.pack_row.grid_columnconfigure(0, weight=0)
+        self.pack_row.grid_columnconfigure(self.PACKS_PER_PAGE + 1, weight=0)
+        for i, p in enumerate(packs):
+            self.pack_row.grid_columnconfigure(i + 1, weight=1, uniform="p")
+            make_pack_card(self.pack_row, self.app, p, full=False).grid(row=0, column=i + 1, sticky="nsew", padx=4)
+        if pages > 1:
+            for col, text, step in ((0, "‹", -1), (self.PACKS_PER_PAGE + 1, "›", 1)):
+                ctk.CTkButton(self.pack_row, text=text, width=26, height=26, corner_radius=13, fg_color=CARD2,
+                              hover_color=BORDER, font=F(16, "bold"), command=lambda s=step: self.turn_page(s)).grid(
+                    row=0, column=col, padx=4)
 
     def tick(self):
         if self._job:
@@ -1335,22 +1472,30 @@ class AddonsPage(Page):
         self.render()
 
     def make_remote_card(self, item):
-        installed = self.app.inst.has_addon(item["title"])
-        c = card(self.host, height=112, corner_radius=10)
+        c = card(self.host, height=CARD_H, corner_radius=10)
         ic = label(c, "🧩", 20, width=46, height=46, fg_color=CARD2, corner_radius=10)
         ic.place(x=12, y=14)
         self.app.images.load(item["icon"] or item["thumb"], (46, 46), ic)
         label(c, item["title"][:20], 13, "bold", anchor="w").place(x=68, y=10)
-        label(c, item["summary"][:56], 11, color=MUTED, anchor="w", justify="left", wraplength=120).place(x=68, y=32)
+        label(c, item["summary"][:48], 11, color=MUTED, anchor="w", justify="left", wraplength=120).place(x=68, y=30)
         mr = item["source"] == "modrinth"
         label(c, " MR " if mr else " CF ", 9, "bold", "white", fg_color=GREEN if mr else AMBER,
               corner_radius=5).place(relx=1, x=-8, y=8, anchor="ne")
-        if installed:
-            label(c, "✓ Installed", 11, "bold", GREEN).place(x=68, y=80)
-        else:
-            button(c, "Install", lambda it=item: self.app.install_item(it), height=24, width=70,
-                   font=F(11, "bold")).place(x=68, y=78)
+        self.addon_controls(c, item["title"], lambda it=item: self.app.install_item(it))
         return c
+
+    def addon_controls(self, c, name, on_install):
+        """Bottom of a card. Not installed: [Install]. Installed: a toggle switch (mod on/off) above a [Remove] button."""
+        state = self.app.inst.addon_state(name)
+        if state is None:
+            button(c, "Install", on_install, height=24, width=70, font=F(11, "bold")).place(x=68, y=CARD_H - 34)
+            return
+        sw = ctk.CTkSwitch(c, text="ON" if state == "on" else "OFF", width=44, progress_color=GREEN, font=F(11, "bold"),
+                           text_color=GREEN if state == "on" else MUTED, command=lambda: self.app.toggle_addon(name))
+        sw.select() if state == "on" else sw.deselect()
+        sw.place(x=68, y=CARD_H - 66)
+        button(c, "Remove", lambda: self.app.remove_addon(name), primary=False, height=24, width=70,
+               font=F(11, "bold"), text_color="#F87171").place(x=68, y=CARD_H - 34)
 
     def render_remote(self, cols):
         items, notes = self.remote["items"], self.remote["notes"]
@@ -1368,7 +1513,7 @@ class AddonsPage(Page):
 
     def refresh_addons(self):
         inst = self.app.inst
-        done = sum(inst.has_addon(a[0]) for a in ADDONS)
+        done = sum(inst.addon_state(a[0]) is not None for a in ADDONS)
         self.tile_total.configure(text=str(len(ADDONS)))
         self.tile_inst.configure(text=f"{done} / {len(ADDONS)}")
         if done == len(ADDONS):
@@ -1413,22 +1558,15 @@ class AddonsPage(Page):
 
     def make_card(self, a):
         name, slug, cat, desc = a
-        installed = self.app.inst.has_addon(name)
-        c = card(self.host, height=112, corner_radius=10, border_color=CYAN if name == self.selected else BORDER)
+        c = card(self.host, height=CARD_H, corner_radius=10, border_color=CYAN if name == self.selected else BORDER)
         ic = label(c, "🧩", 20, width=46, height=46, fg_color=CARD2, corner_radius=10)
         ic.place(x=12, y=14)
         self.app.icon_for(ic, slug, (46, 46))
         title = label(c, name, 13, "bold", anchor="w")
         title.place(x=68, y=10)
-        d = label(c, desc, 11, color=MUTED, anchor="w", justify="left", wraplength=120)
-        d.place(x=68, y=32)
-        if installed:
-            st = label(c, "✓ Installed", 11, "bold", GREEN)
-            st.place(x=68, y=80)
-        else:
-            st = button(c, "Install", lambda n=name: self.app.install_addons([n]), height=24, width=70,
-                        font=F(11, "bold"))
-            st.place(x=68, y=78)
+        d = label(c, desc[:48], 11, color=MUTED, anchor="w", justify="left", wraplength=120)
+        d.place(x=68, y=30)
+        self.addon_controls(c, name, lambda n=name: self.app.install_addons([n]))
         for w in (c, ic, title, d):
             w.bind("<Button-1>", lambda e, n=name: self.select(n))
         return c
@@ -1440,8 +1578,9 @@ class AddonsPage(Page):
         self.info_name.configure(text=name.split(" (")[0])
         self.info_cat.configure(text=cat)
         self.info_desc.configure(text=desc)
-        ok = inst.has_addon(name)
-        self.info_rows["Status"].configure(text="Installed" if ok else "Not installed", text_color=GREEN if ok else AMBER)
+        state = inst.addon_state(name)
+        self.info_rows["Status"].configure(text={"on": "Installed", "off": "Disabled"}.get(state, "Not installed"),
+                                           text_color=GREEN if state == "on" else AMBER)
         self.info_rows["Version"].configure(text=inst.addons.get(name, {}).get("version", "..."))
         self.info_rows["Minecraft"].configure(text=inst.mc)
         self.info_rows["Author"].configure(text="...")
@@ -1687,6 +1826,7 @@ class SettingsPage(Page):
         "Performance": ["PERFORMANCE SETTINGS", "TRANSLATION"],
         "Minecraft": ["MINECRAFT SETTINGS"],
         "Launcher": ["LAUNCHER SETTINGS"],
+        "SS Agent": ["SS AGENT (AI)"],
         "Updates": ["LAUNCHER SETTINGS", "SUPERSONIC MODS"],
         "Privacy": ["LAUNCHER SETTINGS"],
         "Advanced": ["DOWNLOAD SETTINGS", "CLOUD & SYNC", "TRANSLATION", "SUPERSONIC MODS"]}
@@ -1776,6 +1916,15 @@ class SettingsPage(Page):
                  "Download", self.download_engine, {}),
                 ("Translated Cache", "Delete translated shader files (rebuilt automatically).", "button", "Clear",
                  self.clear_translation, {})]),
+            ("SS AGENT (AI)", [
+                ("AI Provider", "OpenRouter or Google Gemini.", "menu", "ai_provider", list(AI.PROVIDERS),
+                 dict(after=self.ai_changed)),
+                ("API Key", "Paste the key of the selected provider.", "button", "Set key", self.ai_key, {}),
+                ("Model", "Auto detects the best model, or pick one.", "button", "Choose", self.ai_models, {}),
+                ("Token Limit", "Maximum length of one AI answer.", "menu", "ai_max_tokens",
+                 [str(n) for n in AI.TOKEN_CHOICES], dict(show=str, conv=int, after=self.ai_changed)),
+                ("Send Logs to AI", "Attach crash logs (user name removed) when you ask about errors.", "switch",
+                 "ai_send_logs", None, {})]),
             ("SUPERSONIC MODS", [
                 ("Auto Install Mods", "Install mods from the Supersonic mods repo for supported versions.", "switch",
                  "auto_custom_mods", None, {}),
@@ -1806,6 +1955,9 @@ class SettingsPage(Page):
                 self.tr_status = label(c, self.translation_text(), 10, color=MUTED, anchor="w", justify="left",
                                        wraplength=290)
                 self.tr_status.pack(anchor="w", padx=16, pady=(2, 12))
+            elif title == "SS AGENT (AI)":
+                self.ai_status = label(c, self.ai_text(), 10, color=MUTED, anchor="w", justify="left", wraplength=290)
+                self.ai_status.pack(anchor="w", padx=16, pady=(2, 12))
             elif title == "SUPERSONIC MODS":
                 self.mods_status = label(c, self.mods_text(), 10, color=MUTED, anchor="w", justify="left",
                                          wraplength=290)
@@ -1840,6 +1992,35 @@ class SettingsPage(Page):
     def on_tab(self, tab):
         self.tab = tab
         self.build()
+
+    # -- SS Agent helpers --
+    def ai_text(self):
+        ai = self.app.ss_agent.ai
+        key = "key set ✓" if ai.ready() else "NO KEY - add one with 'Set key'"
+        return f"{ai.provider}: {key}\nModel: {ai.current_model_text()}\nAnswer limit: {ai.max_tokens()} tokens"
+
+    def ai_changed(self):
+        try:
+            self.ai_status.configure(text=self.ai_text())
+        except Exception:
+            pass
+        self.app.refresh_agent_status()
+
+    def ai_key(self):
+        ai = self.app.ss_agent.ai
+        name = "ai_openrouter_key" if ai.provider == AI.OPENROUTER else "ai_gemini_key"
+        site = "openrouter.ai/keys" if ai.provider == AI.OPENROUTER else "aistudio.google.com/apikey"
+
+        def save(d):
+            self.app.cfg.set(name, d["key"])
+            self.app.ss_agent.ai._models.pop(ai.provider, None)
+            self.ai_changed()
+            self.app.toast(f"✓ {ai.provider} key saved", GREEN)
+        FormDialog(self.app, f"{ai.provider} API key", [("key", f"API key (get one at {site})", "entry",
+                                                         self.app.cfg.get(name))], save)
+
+    def ai_models(self):
+        ModelPicker(self.app, self.ai_changed)
 
     # -- translation / mods helpers --
     def translation_text(self):
@@ -2037,6 +2218,70 @@ class Dialog(ctk.CTkToplevel):
             self.grab_set()
         except Exception:                 # noqa: BLE001 - window may already be closed
             pass
+
+
+class ModelPicker(Dialog):
+    """Choose the AI model: 'Auto' (best available) or one entry of the provider's model list."""
+
+    def __init__(self, app, on_done):
+        super().__init__(app, "SS Agent - choose model", "620x640")
+        self.on_done, self.models, self.ai = on_done, [], app.ss_agent.ai
+        label(self, f"{self.ai.provider} models", 18, "bold").pack(anchor="w", padx=20, pady=(16, 0))
+        self.info = label(self, "Loading model list...", 12, color=MUTED)
+        self.info.pack(anchor="w", padx=20)
+        bar = ctk.CTkFrame(self, fg_color="transparent")
+        bar.pack(fill="x", padx=20, pady=8)
+        self.search = ctk.CTkEntry(bar, placeholder_text="Search models...", height=34)
+        self.search.pack(side="left", fill="x", expand=True)
+        self.search.bind("<KeyRelease>", lambda e: self.render())
+        button(bar, "⟳ Refresh", lambda: self.load(True), primary=False, width=90, height=34).pack(side="left", padx=(8, 0))
+        self.host = ctk.CTkScrollableFrame(self, fg_color="transparent")
+        self.host.pack(fill="both", expand=True, padx=14, pady=(0, 12))
+        self.load()
+
+    def load(self, refresh=False):
+        self.info.configure(text="Loading model list...", text_color=MUTED)
+
+        def work():
+            try:
+                models = self.ai.models(refresh=refresh)
+                err = ""
+            except AI.AIError as exc:
+                models, err = [], str(exc)
+            self.app.ui(self.loaded, models, err)
+        self.app.bg(work)
+
+    def loaded(self, models, err):
+        if not self.winfo_exists():
+            return
+        self.models = sorted(models, key=lambda m: (not m["free"], m["id"]))
+        self.info.configure(text=err or f"{len(models)} models • pick one or keep Auto", text_color=RED if err else MUTED)
+        self.render()
+
+    def render(self):
+        for w in self.host.winfo_children():
+            w.destroy()
+        q = self.search.get().strip().lower()
+        current = self.ai.model_setting()
+        rows = [("Auto", "Auto (recommended) - detects the best available model", "")] + [
+            (m["id"], m["name"], ("FREE  " if m["free"] else "") + (f"{m['ctx'] // 1000}K ctx" if m["ctx"] else ""))
+            for m in self.models if not q or q in m["id"].lower() or q in m["name"].lower()]
+        for mid, name, note in rows[:120]:
+            r = card(self.host, corner_radius=8, border_color=CYAN if mid == current else BORDER)
+            r.pack(fill="x", pady=2)
+            col = ctk.CTkFrame(r, fg_color="transparent")
+            col.pack(side="left", fill="x", expand=True, padx=10, pady=6)
+            label(col, name[:64], 12, "bold", anchor="w").pack(anchor="w")
+            label(col, (mid + "  " + note).strip()[:80], 10, color=MUTED, anchor="w").pack(anchor="w")
+            button(r, "✓ In use" if mid == current else "Use", lambda m=mid: self.pick(m), primary=mid != current,
+                   width=80, height=28, font=F(11, "bold")).pack(side="right", padx=10)
+        if len(rows) > 120:
+            label(self.host, f"{len(rows) - 120} more - use the search box.", 11, color=MUTED).pack(pady=8)
+
+    def pick(self, model):
+        self.app.cfg.set("ai_model", model)
+        self.on_done()
+        self.render()
 
 
 class VersionPicker(Dialog):
@@ -2542,6 +2787,8 @@ class App(ctk.CTk):
         self.content = C.ContentManager(self.cfg, self.store, self.custom_mods, self.launcher)
         self.launcher.on_instance_changed = lambda inst: self.mgr.save()
         self.agent = B.Agent(self.cfg)
+        self.ss_agent = AI.SSAgent(self.cfg, self.agent)     # AI crash assistant (OpenRouter / Gemini)
+        self.agent_busy = False
         self.images = ImageStore(self)
         self.logs, self.panels, self.icon_urls, self.icon_waiters = [], [], {}, []
         self.running = self.busy_addons = self.busy_pack = False
@@ -2556,17 +2803,17 @@ class App(ctk.CTk):
         self.protocol("WM_DELETE_WINDOW", self.on_close)
         self.build_header()
         self.build_sidebar()
-        self.content = ctk.CTkFrame(self, fg_color="transparent")
-        self.content.grid(row=1, column=1, sticky="nsew", padx=14, pady=(10, 14))
-        self.content.grid_columnconfigure(0, weight=1)
-        self.content.grid_rowconfigure(0, weight=1)
+        self.body = ctk.CTkFrame(self, fg_color="transparent")     # (not "content": that name is the ContentManager)
+        self.body.grid(row=1, column=1, sticky="nsew", padx=14, pady=(10, 14))
+        self.body.grid_columnconfigure(0, weight=1)
+        self.body.grid_rowconfigure(0, weight=1)
         self.pages = {
-            "Dashboard": DashboardPage(self.content, self), "Modpacks": ModpacksPage(self.content, self),
-            "Addons": AddonsPage(self.content, self), "Instances": ListPage(self.content, self, "Instances"),
-            "Servers": ListPage(self.content, self, "Servers"),
-            "Resource Packs": ListPage(self.content, self, "Resource Packs"),
-            "Worlds": ListPage(self.content, self, "Worlds"), "Settings": SettingsPage(self.content, self),
-            "Agent (AI)": AgentPage(self.content, self)}
+            "Dashboard": DashboardPage(self.body, self), "Modpacks": ModpacksPage(self.body, self),
+            "Addons": AddonsPage(self.body, self), "Instances": ListPage(self.body, self, "Instances"),
+            "Servers": ListPage(self.body, self, "Servers"),
+            "Resource Packs": ListPage(self.body, self, "Resource Packs"),
+            "Worlds": ListPage(self.body, self, "Worlds"), "Settings": SettingsPage(self.body, self),
+            "Agent (AI)": AgentPage(self.body, self)}
         self.toast_lbl = label(self, "", 13, "bold", "white", corner_radius=10, height=40, wraplength=760)
         self.show("Dashboard")
         self.log("Supersonic Client started")
@@ -2839,7 +3086,20 @@ class App(ctk.CTk):
                 proc.wait()
                 if hide:
                     self.ui(self.deiconify)
-                early_crash = bool(proc.returncode) and time.time() - started < 25
+                lived = time.time() - started
+                if proc.returncode or lived < 25:
+                    # "Game is running!" must not stay on screen after the process is gone
+                    code = proc.returncode
+                    self.ui(dash.set_status, f"Game stopped after {lived:.0f}s (exit code {code}) - see launcher_output.log",
+                            RED if code else AMBER)
+                    try:
+                        tail = (inst.dir / "launcher_output.log").read_text("utf-8", "replace").strip().splitlines()[-8:]
+                        self.log("Game output (last lines): " + " | ".join(tail))
+                    except OSError:
+                        pass
+                else:
+                    self.ui(dash.set_status, "Game closed", CYAN)
+                early_crash = bool(proc.returncode) and lived < 25
                 if early_crash and self.launcher.translation.record_launch(proc.translation, True):
                     retry = True                         # Auto mode: D3D12 crashed, run again with plain OpenGL
                     self.log("D3D12 translation crashed at start - switching to OpenGL")
@@ -2908,7 +3168,7 @@ class App(ctk.CTk):
         if self.busy_addons:
             return self.toast("Addon install already running...", AMBER)
         inst = self.inst
-        todo = [n for n in names if not inst.has_addon(n)]
+        todo = [n for n in names if inst.addon_state(n) is None]
         if not todo:
             return self.toast("✓ Everything is already installed", GREEN)
         self.busy_addons = True
@@ -2964,6 +3224,165 @@ class App(ctk.CTk):
             if on_done:
                 self.ui(on_done)
         self.bg(work)
+
+    def toggle_addon(self, name):
+        """Switch an installed addon on/off by moving its file between <folder> and <folder>_disabled."""
+        inst = self.inst
+        on, off = inst.addon_files(name)
+        if on is None:
+            return
+
+        def work():
+            try:
+                if on.exists():
+                    src, dst, disabling = on, off, True
+                elif off.exists():
+                    src, dst, disabling = off, on, False
+                else:
+                    return
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                dst.unlink(missing_ok=True)
+                shutil.move(str(src), str(dst))
+                if disabling:
+                    self.custom_mods.block(inst, src.name)       # Supersonic Mods must not put it back
+                self.log(f"{'Disabled' if disabling else 'Enabled'} {name}")
+                self.ui(self.toast, f"{'⏸ Disabled' if disabling else '✓ Enabled'} {name}", AMBER if disabling else GREEN)
+            except OSError as exc:
+                self.ui(self.toast, f"Could not switch {name}: {exc} (is the game running?)", RED)
+            self.ui(self.refresh_addon_views)
+        self.bg(work)
+
+    def remove_addon(self, name):
+        """Delete an installed addon (whether on or off). The card goes back to [Install]."""
+        inst = self.inst
+        if ADDON_MAP.get(name, ("", "", ""))[2] == "Libraries" and not messagebox.askyesno(
+                "Remove", f"{name} is a library other mods may need.\nRemove it anyway?"):
+            return
+        on, off = inst.addon_files(name)
+
+        def work():
+            try:
+                for f in (on, off):
+                    if f is not None:
+                        f.unlink(missing_ok=True)
+                info = inst.addons.pop(name, None)
+                if info and info.get("dir", "mods") == "mods":
+                    self.custom_mods.block(inst, info["filename"])
+                self.mgr.save()
+                self.log(f"Removed {name}")
+                self.ui(self.toast, f"🗑 Removed {name}", AMBER)
+            except OSError as exc:
+                self.ui(self.toast, f"Could not remove {name}: {exc} (is the game running?)", RED)
+            self.ui(self.refresh_addon_views)
+        self.bg(work)
+
+    # -- SS Agent (AI) --
+    def refresh_agent_status(self):
+        for p in self.panels:
+            p.refresh_status()
+
+    def ask_agent(self, msg, force_logs=False):
+        if self.agent_busy:
+            return self.toast("SS Agent is still thinking...", AMBER)
+        self.agent_busy = True
+        for p in self.panels:
+            p.set_busy(True)
+        inst = self.inst
+
+        def work():
+            try:
+                res = self.ss_agent.ask(msg, inst, force_logs)
+            except AI.AIError as exc:
+                self.ui(self.agent_failed, str(exc))
+            except Exception as exc:                        # noqa: BLE001 - never leave the panel stuck on "Thinking"
+                self.ui(self.agent_failed, f"Unexpected error: {exc}")
+            else:
+                self.ui(self.agent_reply, res, inst)
+        self.bg(work)
+
+    def agent_done(self):
+        self.agent_busy = False
+        for p in self.panels:
+            p.set_busy(False)
+
+    def agent_failed(self, text):
+        self.agent_done()
+        self.log(f"SS Agent error: {text[:80]}")
+        self.say_all(f"⚠ {text}")
+
+    def agent_reply(self, res, inst):
+        self.agent_done()
+        text = res["text"] + (f"\n\n(model: {res['model']})" if res.get("model") else "")
+        self.say_all(text)
+        if res.get("local_action"):
+            self.run_action(res["local_action"])
+        plans = AI.plan_files(inst, res["files"]) if res["files"] else []
+        lines = AI.describe(plans, res["actions"])
+        if not lines:
+            return
+        if not any(p["dest"] for p in plans) and not res["actions"]:
+            return self.say_all("I could not apply the proposed files:\n" + "\n".join(lines))
+        ok = messagebox.askyesno("SS Agent - apply changes?", "SS Agent wants to make these changes in "
+                                 f"'{inst.name}':\n\n" + "\n".join(lines[:25]) + "\n\nApply them? (overwritten files "
+                                 "are backed up to ss_agent_backups)")
+        if not ok:
+            return self.say_all("OK, nothing was changed.")
+        self.bg(lambda: self.apply_proposals(inst, plans, res))
+
+    def apply_proposals(self, inst, plans, res):
+        report = []
+        try:
+            report += [f"✓ wrote {w}" for w in AI.apply_files(inst, plans, res["files"])]
+        except OSError as exc:
+            report.append(f"✖ could not write files: {exc}")
+        for name, arg in res["actions"]:
+            try:
+                report.append(self.run_ai_action(inst, name, arg))
+            except Exception as exc:                        # noqa: BLE001
+                report.append(f"✖ {name} {arg}: {exc}")
+        self.mgr.save()
+        self.log(f"SS Agent applied {len(report)} change(s)")
+        self.ui(self.say_all, "\n".join(report) or "Nothing to apply.")
+        self.ui(self.refresh_addon_views)
+
+    PROTECTED_MODS = {"fabric-api", "fabricloader", "fabric-loader", "quilt_loader", "forge", "neoforge"}
+
+    def run_ai_action(self, inst, name, arg):
+        cm = self.content
+        if name in ("disable_mod", "enable_mod", "remove_mod"):
+            wanted = arg.replace("[DISABLED]", "").strip().lower()
+            item = next((i for i in cm.list(inst, "mod") if i.name.lower() == wanted), None)
+            if not item:
+                return f"✖ {arg}: no mod file with that name"
+            if item.mod_id in self.PROTECTED_MODS:
+                return f"✖ {item.name}: core library, not touched"
+            if name == "remove_mod":
+                cm.delete(inst, item)
+                for key, info in list(inst.addons.items()):
+                    if info.get("filename") == item.name:
+                        inst.addons.pop(key)
+                return f"✓ removed {item.name}"
+            want = name == "enable_mod"
+            if item.enabled == want:
+                return f"• {item.name} is already {'enabled' if want else 'disabled'}"
+            cm.toggle(inst, item)
+            return f"✓ {'enabled' if want else 'disabled'} {item.name}"
+        if name in ("install_mod", "install_shader", "install_resourcepack"):
+            ptype = name.split("_", 1)[1]
+            slug = arg.split()[0]
+            info = cm.install(inst, {"source": "modrinth", "id": slug, "slug": slug, "title": slug, "ptype": ptype})
+            if not info:
+                return f"✖ {slug}: no compatible file for Minecraft {inst.mc}"
+            inst.addons[slug] = info
+            return f"✓ installed {slug}"
+        if name == "set_ram":
+            mb = int(re.sub(r"\D", "", arg) or 0)
+            total = B.total_ram_gb()
+            cap = int(total * 1024 * 0.75) if total else 16384
+            mb = max(1024, min(mb, cap)) // 256 * 256
+            self.cfg.set("ram_mb", mb)
+            return f"✓ RAM allocation set to {mb} MB"
+        return f"✖ unknown action {name}"
 
     def run_action(self, action):
         if action == "scan":
