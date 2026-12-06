@@ -19,6 +19,8 @@ from pathlib import Path
 import requests
 import minecraft_launcher_lib as mll
 
+import shader_cache as SC
+
 try:
     from requests.adapters import HTTPAdapter, Retry
 except ImportError:      # very old requests
@@ -70,6 +72,7 @@ DEFAULTS = {
     # SS Agent (AI crash assistant): provider = OpenRouter or Gemini, model "Auto" = detect the best one
     "ai_provider": "OpenRouter", "ai_model": "Auto", "ai_max_tokens": 2048, "ai_send_logs": True,
     "ai_openrouter_key": "", "ai_gemini_key": "",
+    "shader_cache_gb": 4,           # limit of the compiled-shader profiles (see shader_cache.py)
 }
 
 
@@ -2575,15 +2578,40 @@ class Launcher:
         if plan:
             cmd[0] = plan["java"]
             env = dict(os.environ, **plan["env"])
+        shader_session = None
+        try:                                                   # compiled-shader profiles: restore before, store after
+            sc = self.shader_cache(plan)
+            shader_session = sc.begin(inst, plan["mode"] if plan else "OpenGL")
+            env = dict(env or os.environ, **sc.env())
+        except Exception as exc:                               # noqa: BLE001 - optional layer, never blocks the game
+            self.translation.tlog(f"shader cache skipped: {exc}")
         status("Starting game...")
         log = open(inst.dir / "launcher_output.log", "wb")
         proc = subprocess.Popen(cmd, cwd=str(inst.dir), stdout=log, stderr=subprocess.STDOUT,
                                 creationflags=NO_WINDOW, env=env)
+        proc.shader_session = shader_session
         proc.translation = plan["mode"] if plan else None     # read by the UI (crash fallback, log line)
         proc.translation_note = self.translation.last_note
         if plan:
             self.watch_translated(proc, inst.dir / "launcher_output.log")
         return proc
+
+    def shader_cache(self, plan=None):
+        """Compiled-shader profile store. Pool = the folder the Mesa driver compiles into."""
+        tr = self.translation
+        sig = tr.engine_signature() if plan else "native"
+        return SC.ShaderCache(tr.cache_dir, tr.root / "profiles", self.cfg.get("shader_cache_gb", 4), gpu=sig)
+
+    def finish_shaders(self, proc, inst):
+        """After the game exited: keep what it compiled under the profile of the final shader settings."""
+        sess = getattr(proc, "shader_session", None)
+        if not sess:
+            return 0
+        try:
+            return self.shader_cache(True if proc.translation else None).finish(sess, inst)
+        except Exception as exc:                               # noqa: BLE001
+            self.translation.tlog(f"shader cache store failed: {exc}")
+            return 0
 
     def watch_translated(self, proc, log_path, quiet_seconds=180):
         """D3D12 can hang the GPU driver: the game then never shows a window and the PC may freeze.

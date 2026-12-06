@@ -1954,7 +1954,9 @@ class SettingsPage(Page):
                 ("Translation Engine", "Download / repair the D3D12 engine files (Retry after a failed download).", "button",
                  "Download", self.download_engine, {}),
                 ("Translated Cache", "Delete translated shader files (rebuilt automatically).", "button", "Clear",
-                 self.clear_translation, {})]),
+                 self.clear_translation, {}),
+                ("Shader Cache Limit", "Compiled shaders are saved per shader pack + settings (GB).", "menu",
+                 "shader_cache_gb", ["1", "2", "4", "8", "16"], dict(show=str, conv=int, after=self.translation_changed))]),
             ("SS AGENT (AI)", [
                 ("AI Provider", "OpenRouter or Google Gemini.", "menu", "ai_provider", list(AI.PROVIDERS),
                  dict(after=self.ai_changed)),
@@ -2065,7 +2067,12 @@ class SettingsPage(Page):
     def translation_text(self):
         tr = self.app.launcher.translation
         folder = "hidden" if tr.hidden else "visible"
-        return f"{tr.describe()}\nTranslated files folder: {folder}"
+        try:
+            st = self.app.launcher.shader_cache().stats()
+            cache = f"\nShader cache: {st['profiles']} profile(s), {st['bytes'] / 1048576:.0f} MB"
+        except Exception:                                    # noqa: BLE001
+            cache = ""
+        return f"{tr.describe()}\nTranslated files folder: {folder}{cache}"
 
     def translation_changed(self):
         self.app.launcher.translation.reset_state()      # a new choice clears an automatic OpenGL fallback
@@ -3138,6 +3145,7 @@ class App(ctk.CTk):
                         pass
                 else:
                     self.ui(dash.set_status, "Game closed", CYAN)
+                self.bg(lambda: self.launcher.finish_shaders(proc, inst))   # keep compiled shaders with their settings
                 early_crash = bool(proc.returncode) and lived < 25
                 if early_crash and self.launcher.translation.record_launch(proc.translation, True):
                     retry = True                         # Auto mode: D3D12 crashed, run again with plain OpenGL
