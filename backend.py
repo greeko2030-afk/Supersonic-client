@@ -2002,9 +2002,25 @@ class Translation:
         except OSError:
             shutil.copy2(src, dst)
 
+    @staticmethod
+    def _jre_broken(dst, home):
+        """Names of entries of the real JRE that do NOT resolve inside the shadow copy (broken junction / missing file).
+        os.path.exists() follows links, so a junction whose target vanished counts as missing."""
+        bad = [e.name for e in home.iterdir() if e.name != "bin" and not os.path.exists(dst / e.name)]
+        for rel in ("lib/jvm.cfg", "lib/modules", "conf"):          # what java.exe needs before it can even start
+            if (home / rel).exists() and not os.path.exists(dst / rel):
+                top = rel.split("/")[0]
+                if top not in bad:
+                    bad.append(top)
+        return bad
+
     def _shadow_jre(self, java_exe):
         java_exe = Path(java_exe).resolve()
         home = java_exe.parent.parent
+        if not (home / "lib").is_dir():
+            raise RuntimeError(f"Java folder is incomplete (no lib folder): {home}")
+        if not any(home.glob("lib/jvm.cfg")) and not any(home.glob("lib/*/jvm.cfg")):
+            raise RuntimeError(f"Java runtime is damaged (no jvm.cfg / jvm.dll): {home}")
         st = java_exe.stat()
         key = hashlib.sha1(f"{home}|{st.st_size}|{st.st_mtime_ns}".encode()).hexdigest()[:10]
         dst = self.root / "jre" / key
@@ -2012,7 +2028,9 @@ class Translation:
         marker = dst / ".ready"
         sig = self.engine_signature()
         if marker.is_file() and shadow_exe.exists() and marker.read_text("utf-8") == sig:
-            return shadow_exe
+            if not self._jre_broken(dst, home):
+                return shadow_exe
+            self.tlog(f"shadow JRE {key} has broken links - rebuilding")
         rmtree_safe(dst)
         (dst / "bin").mkdir(parents=True)
         for entry in home.iterdir():                          # lib, conf, legal, release ... are shared by link
@@ -2030,6 +2048,15 @@ class Translation:
                 if os.path.lexists(target):
                     target.unlink()
                 self._link_file(src, target)
+        for name in self._jre_broken(dst, home):              # a junction that does not work: use a real copy instead
+            self.tlog(f"shadow JRE: link '{name}' unusable - copying it")
+            rmtree_safe(dst / name)
+            src = home / name
+            shutil.copytree(src, dst / name) if src.is_dir() else shutil.copy2(src, dst / name)
+        still = self._jre_broken(dst, home)
+        if still:                                             # give up cleanly: the launcher then plays with OpenGL
+            rmtree_safe(dst)
+            raise RuntimeError(f"shadow Java copy is incomplete ({', '.join(still)})")
         marker.write_text(sig, "utf-8")
         return shadow_exe
 
