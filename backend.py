@@ -2007,12 +2007,15 @@ class Translation:
 
     @staticmethod
     def _jre_broken(dst, home):
-        """Names of entries of the real JRE that do NOT resolve inside the shadow copy (broken junction / missing file).
-        os.path.exists() follows links, so a junction whose target vanished counts as missing."""
+        """Relative paths of the real JRE that do NOT resolve inside the shadow copy (broken junction / missing file).
+        os.path.exists() follows links, so a junction whose target vanished counts as missing. Looks into bin/ too."""
         bad = [e.name for e in home.iterdir() if e.name != "bin" and not os.path.exists(dst / e.name)]
-        for rel in ("lib/jvm.cfg", "lib/modules", "conf"):          # what java.exe needs before it can even start
-            if (home / rel).exists() and not os.path.exists(dst / rel):
-                top = rel.split("/")[0]
+        if (home / "bin").is_dir():
+            bad += [f"bin/{e.name}" for e in (home / "bin").iterdir() if not os.path.exists(dst / "bin" / e.name)]
+        for rel in ("lib/jvm.cfg", "lib/modules", "conf", "bin/server/jvm.dll", "bin/client/jvm.dll"):
+            if (home / rel).exists() and not os.path.exists(dst / rel):     # what java.exe needs to even start
+                parts = rel.split("/")
+                top = "/".join(parts[:2]) if parts[0] == "bin" else parts[0]
                 if top not in bad:
                     bad.append(top)
         return bad
@@ -2023,7 +2026,9 @@ class Translation:
         if not (home / "lib").is_dir():
             raise RuntimeError(f"Java folder is incomplete (no lib folder): {home}")
         if not any(home.glob("lib/jvm.cfg")) and not any(home.glob("lib/*/jvm.cfg")):
-            raise RuntimeError(f"Java runtime is damaged (no jvm.cfg / jvm.dll): {home}")
+            raise RuntimeError(f"Java runtime is damaged (no jvm.cfg): {home}")
+        if not any(home.glob("bin/*/jvm.dll")) and platform.system() == "Windows":
+            raise RuntimeError(f"Java runtime is damaged (no bin\\server\\jvm.dll): {home}")
         st = java_exe.stat()
         key = hashlib.sha1(f"{home}|{st.st_size}|{st.st_mtime_ns}".encode()).hexdigest()[:10]
         dst = self.root / "jre" / key
