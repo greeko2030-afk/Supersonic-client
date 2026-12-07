@@ -45,6 +45,13 @@ MR_API = "https://api.modrinth.com/v2"
 CF_API = "https://api.curseforge.com/v1"
 UA = {"User-Agent": "greeko2030-afk/Supersonic-Client/2.7.0 (github.com/greeko2030-afk/Supersonic-Client)"}
 LOADERS = ("fabric", "forge", "neoforge", "quilt")
+D3D12_PREFIX = "supersonic-d3d12-"
+
+
+def is_d3d12_jar(name):
+    """The Supersonic D3D12 mod: always on, never listed in the UI, never disabled / removed by the launcher."""
+    n = str(name).lower()
+    return n.startswith(D3D12_PREFIX) and n.endswith(".jar")
 CF_LOADER_ID = {"forge": 1, "fabric": 4, "quilt": 5, "neoforge": 6}
 CF_CLASS = {"modpack": 4471, "mod": 6, "resourcepack": 12, "shader": 6552, "datapack": 6945}
 CONTENT_DIRS = {"mod": "mods", "resourcepack": "resourcepacks", "shader": "shaderpacks", "datapack": "datapacks"}
@@ -73,6 +80,8 @@ DEFAULTS = {
     "ai_provider": "OpenRouter", "ai_model": "Auto", "ai_max_tokens": 2048, "ai_send_logs": True,
     "ai_openrouter_key": "", "ai_gemini_key": "",
     "shader_cache_gb": 4,           # limit of the compiled-shader profiles (see shader_cache.py)
+    "d3d12_mod_url": "https://github.com/greeko2030-afk/D3d12/releases/download/v1.0.0/supersonic-d3d12-1.0.0.jar",
+    "intro_sound": True,
 }
 
 
@@ -431,7 +440,7 @@ def drop_older_copies(inst, keep):
         return []
     moved = []
     for other in inst.mods_dir.glob("*.jar"):
-        if other == keep or other.name == keep.name:
+        if other == keep or other.name == keep.name or is_d3d12_jar(other.name):
             continue
         other_meta = read_jar_meta(other)
         if other_meta and other_meta["id"] == meta["id"]:
@@ -785,24 +794,49 @@ class PackInstaller:
     def __init__(self, cfg, instances, cf):
         self.cfg, self.instances, self.cf = cfg, instances, cf
 
-    def install(self, pack, status, progress):
-        """Returns (instance, skipped_files)."""
+    @staticmethod
+    def pick_modrinth_version(versions, mc=None, loader=None):
+        """Newest release that fits the chosen Minecraft version / loader (beta, alpha only when nothing else)."""
+        def fits(v):
+            return (not mc or mc in v.get("game_versions", [])) and (not loader or loader in v.get("loaders", []))
+        for kind in ("release", "beta", "alpha"):
+            hit = next((v for v in versions if v["version_type"] == kind and fits(v)), None)
+            if hit:
+                return hit
+        if mc or loader:
+            raise RuntimeError("No build of this modpack for " + " / ".join(x for x in (mc, loader) if x))
+        return versions[0]
+
+    def install(self, pack, status, progress, version=None, mc=None, loader=None):
+        """Returns (instance, skipped_files).
+        version = an entry of Store.versions() = that exact build; else the newest build for mc / loader (if given)."""
         status(f"Resolving {pack['title']}...")
         if pack["source"] == "modrinth":
-            r = http_get(f"{MR_API}/project/{pack['id']}/version")
-            r.raise_for_status()
-            versions = r.json()
-            if not versions:
-                raise RuntimeError("No downloadable version found")
-            v = next((x for x in versions if x["version_type"] == "release"), versions[0])
+            if version:
+                v = version["raw"]
+            else:
+                r = http_get(f"{MR_API}/project/{pack['id']}/version")
+                r.raise_for_status()
+                versions = r.json()
+                if not versions:
+                    raise RuntimeError("No downloadable version found")
+                v = self.pick_modrinth_version(versions, mc, loader)
             f = next((x for x in v["files"] if x.get("primary")), v["files"][0])
             tmp = CACHE_DIR / "packs" / f["filename"]
             status(f"Downloading {f['filename']}...")
             download(f["url"], tmp, f["hashes"].get("sha1"))
             return self.install_mrpack(tmp, pack["title"], status, progress)
-        info = self.cf.get(f"/mods/{pack['id']}/files/{pack['file_id']}")["data"]
+        file_id = pack.get("file_id")
+        if version:
+            file_id = version["id"]
+        elif mc:                                               # newest CurseForge file for that Minecraft version
+            hit = next(iter(self.cf.files(pack["id"], mc, loader, "modpack")), None)
+            if not hit:
+                raise RuntimeError(f"No build of this modpack for {mc}")
+            file_id = hit["id"]
+        info = self.cf.get(f"/mods/{pack['id']}/files/{file_id}")["data"]
         url = info.get("downloadUrl") or self.cf.get(
-            f"/mods/{pack['id']}/files/{pack['file_id']}/download-url")["data"]
+            f"/mods/{pack['id']}/files/{file_id}/download-url")["data"]
         tmp = CACHE_DIR / "packs" / info["fileName"]
         status(f"Downloading {info['fileName']}...")
         download(url, tmp)
@@ -887,6 +921,81 @@ class PackInstaller:
                 target = safe_join(dest, m[len(prefix):])
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_bytes(z.read(m))
+
+
+# ----------------------------------------------------------------------------
+# Supersonic D3D12 mod: one jar from a GitHub release, kept in every instance of a supported version
+# ----------------------------------------------------------------------------
+D3D12_MC = ("26.1", "26.1.1", "26.1.2", "26.2", "26.3",
+            "1.21", "1.21.1", "1.21.2", "1.21.3", "1.21.4", "1.21.5", "1.21.6", "1.21.7", "1.21.8", "1.21.9",
+            "1.21.10", "1.21.11")
+D3D12_LOADERS = ("fabric", "quilt", "neoforge")          # the jar ships fabric.mod.json and neoforge.mods.toml
+
+
+class D3D12Mod:
+    """Installs / updates the Supersonic D3D12 mod in instances whose Minecraft version it supports.
+
+    - downloaded once into the cache, then copied (offline start-ups keep working)
+    - installed only when no supersonic-d3d12-*.jar exists yet: an existing jar is never replaced or removed
+    - the mod cannot be switched off: a copy in mods_disabled is moved back; the UI never lists it
+    """
+
+    def __init__(self, cfg):
+        self.cfg = cfg
+
+    @property
+    def url(self):
+        return str(self.cfg.get("d3d12_mod_url") or "").strip()
+
+    def supported(self, inst):
+        return inst.mc in D3D12_MC and inst.loader in D3D12_LOADERS
+
+    @staticmethod
+    def _valid(path):
+        try:
+            with zipfile.ZipFile(path) as z:
+                return "fabric.mod.json" in z.namelist()
+        except (OSError, zipfile.BadZipFile):
+            return False
+
+    def cached_jar(self, status=lambda s: None):
+        """Path of the jar in the cache, downloading it when needed. None when it cannot be had (offline)."""
+        name = self.url.rsplit("/", 1)[-1].split("?")[0]
+        if not self.url or not name.endswith(".jar"):
+            return None
+        cached = CACHE_DIR / "d3d12mod" / name
+        if cached.is_file() and self._valid(cached):
+            return cached
+        status("Downloading the Supersonic D3D12 mod...")
+        try:
+            download(self.url, cached)
+        except Exception:                                      # noqa: BLE001 - offline: play without it
+            cached.unlink(missing_ok=True)
+            return None
+        if not self._valid(cached):
+            cached.unlink(missing_ok=True)
+            return None
+        return cached
+
+    def ensure(self, inst, status=lambda s: None):
+        """-> 'installed' | 'present' | 'restored' | 'skipped' (never raises for network problems).
+        An existing supersonic-d3d12-*.jar in mods/ is left exactly as it is; one found in mods_disabled/ is moved back."""
+        if not self.supported(inst):
+            return "skipped"
+        if inst.mods_dir.is_dir() and any(inst.mods_dir.glob(D3D12_PREFIX + "*.jar")):
+            return "present"
+        disabled = inst.dir / "mods_disabled"
+        off = sorted(disabled.glob(D3D12_PREFIX + "*.jar")) if disabled.is_dir() else []
+        if off:                                               # it cannot stay off: bring the same file back
+            inst.mods_dir.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(off[-1]), str(inst.mods_dir / off[-1].name))
+            return "restored"
+        jar = self.cached_jar(status)
+        if not jar:
+            return "skipped"
+        inst.mods_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(jar, inst.mods_dir / jar.name)
+        return "installed"
 
 
 # ----------------------------------------------------------------------------
@@ -2565,6 +2674,11 @@ class Launcher:
             status(f"Switching Fabric Loader to {picked} (required by your mods)...")
             if self.on_instance_changed:
                 self.on_instance_changed(inst)
+        try:                                                   # supported versions get the Supersonic D3D12 mod
+            if D3D12Mod(self.cfg).ensure(inst, status) == "installed":
+                status("Supersonic D3D12 mod installed")
+        except Exception as exc:                               # noqa: BLE001 - never block the game for this
+            self.translation.tlog(f"D3D12 mod: {exc}")
         version_id = self.prepare(inst, status, progress)      # instant when already installed
         options = {
             "username": self.cfg.get("username"), "uuid": self.cfg.offline_uuid(), "token": "",
@@ -2698,6 +2812,8 @@ class Agent:
         if not names or not inst.mods_dir.exists():
             return moved
         for jar in sorted(inst.mods_dir.glob("*.jar")):
+            if is_d3d12_jar(jar.name):
+                continue                                      # never switched off
             try:
                 with zipfile.ZipFile(jar) as z:
                     members = {n.lower() for n in z.namelist()}
@@ -2747,6 +2863,8 @@ class Agent:
 
         seen = {}
         for jar in sorted(inst.mods_dir.glob("*.jar")):
+            if is_d3d12_jar(jar.name):
+                continue
             bad, mod_id = False, None
             try:
                 with zipfile.ZipFile(jar) as z:

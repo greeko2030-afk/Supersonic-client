@@ -236,6 +236,8 @@ class ContentManager:
             for p in sorted(base.iterdir(), key=lambda x: x.name.lower()):
                 if p.name.startswith(".") or (kind == "world" and not (p / "level.dat").exists()):
                     continue
+                if kind == "mod" and be.is_d3d12_jar(p.name):
+                    continue                                  # the Supersonic D3D12 mod is not shown or switchable
                 item = self._make_item(kind, p, not disabled)
                 if item:
                     items.append(item)

@@ -76,7 +76,10 @@ SHORT_DESC = {"Sodium": "Boosts FPS", "Iris Shaders": "Shaders Mod", "Lithium": 
 ESSENTIALS = [a[0] for a in ADDONS[:10]]
 CARD_H = 140                 # addon card height (toggle switch + button fit under the description)
 ADDON_TABS = ["All Addons", "Performance", "Visuals", "Gameplay", "Utility", "World Gen", "Libraries"]
-MC_VERSIONS = ["1.21.4", "1.21.1", "1.20.6", "1.20.4", "1.20.1", "1.19.4", "1.18.2", "1.16.5"]
+MC_VERSIONS = ["26.3", "26.2", "26.1.2", "26.1.1", "26.1", "1.21.11", "1.21.10", "1.21.9", "1.21.8", "1.21.7",
+               "1.21.6", "1.21.5", "1.21.4", "1.21.3", "1.21.2", "1.21.1", "1.21", "1.20.6", "1.20.4", "1.20.1",
+               "1.19.4", "1.18.2", "1.16.5"]
+MC_DEFAULT = "1.21.4"                    # preselected when a new instance is created
 
 
 # ----------------------------------------------------------------------------
@@ -618,8 +621,13 @@ def make_pack_card(parent, app, pack, full=True, badge=None):
     if not full:
         tag = (pack.get("tags") or ["Modpack"])[0]
         label(c, f"⚡ {tag}", 9, color=MUTED, anchor="w").pack(anchor="w", padx=10, pady=(0, 8), side="bottom")
-    button(c, "⬇  Install", lambda: app.install_pack(pack), height=30 if full else 26,
-           font=F(12, "bold")).pack(fill="x", padx=10, pady=(10, 6 if not full else 10), side="bottom")
+    row = ctk.CTkFrame(c, fg_color="transparent")
+    row.pack(fill="x", padx=10, pady=(10, 6 if not full else 10), side="bottom")
+    button(row, "⬇  Install", lambda: app.install_pack(pack, use_filter=full), height=30 if full else 26,
+           font=F(12, "bold")).pack(side="left", fill="x", expand=True)
+    if full:                                              # pick an exact build (any Minecraft version) of the pack
+        button(row, "Versions…", lambda: PackVersionPicker(app, pack), primary=False, height=30, width=92,
+               font=F(12, "bold")).pack(side="left", padx=(6, 0))
     return c
 
 
@@ -1268,6 +1276,7 @@ class ModpacksPage(Page):
         label(self.grid_host, "Loading...", 14, color=MUTED).grid(row=0, column=0, columnspan=4, pady=60)
         ver = None if self.version.startswith("All") else self.version
         loader = None if self.loader.startswith("All") else self.loader.lower()
+        self.app.pack_filter = {"mc": ver, "loader": loader}
         sort_mr, sort_cf = self.SORTS[self.sort]
 
         def work():
@@ -1909,7 +1918,8 @@ class SettingsPage(Page):
                 ("Minimize to System Tray", "Close button will minimize the app to tray.", "switch", "minimize_to_tray", None, {}),
                 ("Confirm Before Exit", "Show confirmation dialog when exiting.", "switch", "confirm_exit", None, {}),
                 ("Play Intro Video", "Show the intro with the optimizing progress when the app opens.", "switch",
-                 "intro_enabled", None, {})]),
+                 "intro_enabled", None, {}),
+                ("Intro Sound", "Play the sound of the intro video.", "switch", "intro_sound", None, {})]),
             ("PERFORMANCE SETTINGS", [
                 ("Performance Mode", "Optimize launcher performance.", "menu", "perf_mode",
                  ["Ultra (Recommended)", "Balanced", "Low"], {}),
@@ -2395,6 +2405,74 @@ class VersionPicker(Dialog):
         self.on_pick(version)
 
 
+class PackVersionPicker(Dialog):
+    """Every build of a modpack (any Minecraft version / loader); pick one and install exactly that build."""
+
+    def __init__(self, app, pack):
+        super().__init__(app, f"Versions - {pack['title']}", "780x600")
+        self.pack, self.all, self.token = pack, [], 0
+        label(self, pack["title"], 18, "bold").pack(anchor="w", padx=20, pady=(16, 0))
+        label(self, f"{pack['source'].title()} - each build creates its own instance", 12, color=MUTED).pack(
+            anchor="w", padx=20)
+        bar = ctk.CTkFrame(self, fg_color="transparent")
+        bar.pack(fill="x", padx=20, pady=8)
+        label(bar, "Minecraft version:", 12, color=MUTED).pack(side="left", padx=(0, 8))
+        self.mc_var = ctk.StringVar(value="All")
+        self.mc_menu = menu(bar, ["All"], self.mc_var, lambda v: self.render(), 150)
+        self.mc_menu.pack(side="left")
+        self.info = label(self, "Loading versions...", 12, color=MUTED)
+        self.info.pack(anchor="w", padx=20)
+        self.host = ctk.CTkScrollableFrame(self, fg_color="transparent")
+        self.host.pack(fill="both", expand=True, padx=14, pady=8)
+        self.app.bg(self.load)
+
+    def load(self):
+        try:
+            versions = self.app.store.versions(self.pack, None, True)        # no filter: every build
+            self.app.ui(self.loaded, versions, None)
+        except Exception as exc:                                             # noqa: BLE001
+            self.app.ui(self.loaded, [], exc)
+
+    def loaded(self, versions, error):
+        if not self.winfo_exists():
+            return
+        if error:
+            return self.info.configure(text=f"Could not load versions: {error}", text_color=RED)
+        self.all = versions
+        mcs = sorted({m for v in versions for m in v["mc"]}, key=B.mc_parts, reverse=True)
+        self.mc_menu.configure(values=["All"] + mcs)
+        flt = self.app.pack_filter.get("mc")
+        self.mc_var.set(flt if flt in mcs else "All")
+        self.render()
+
+    def render(self):
+        for w in self.host.winfo_children():
+            w.destroy()
+        want = self.mc_var.get()
+        rows = [v for v in self.all if want == "All" or want in v["mc"]]
+        self.info.configure(text=f"{len(rows)} builds" if rows else "No build for this Minecraft version.",
+                            text_color=MUTED if rows else AMBER)
+        for v in rows[:150]:
+            row = card(self.host, height=54, corner_radius=8)
+            row.pack(fill="x", pady=3)
+            col = {"release": GREEN, "beta": AMBER, "alpha": RED}.get(v["type"], MUTED)
+            label(row, v["type"].upper()[:1], 12, "bold", "white", fg_color=col, corner_radius=6, width=26,
+                  height=26).pack(side="left", padx=(10, 8), pady=12)
+            txt = ctk.CTkFrame(row, fg_color="transparent")
+            txt.pack(side="left", fill="x", expand=True)
+            label(txt, str(v["number"])[:50], 13, "bold", anchor="w").pack(anchor="w")
+            mcs = v["mc"]
+            mc_text = ", ".join(mcs[:4]) + (f" +{len(mcs) - 4}" if len(mcs) > 4 else "")
+            label(txt, f"MC {mc_text or '?'}  -  {', '.join(v['loaders']) or 'any loader'}  -  {str(v['date'])[:10]}",
+                  11, color=MUTED, anchor="w").pack(anchor="w")
+            button(row, "Install", lambda v=v: self.pick(v), width=100, height=30, font=F(12, "bold")).pack(
+                side="right", padx=10)
+
+    def pick(self, version):
+        self.destroy()
+        self.app.install_pack(self.pack, version=version)
+
+
 class InstanceVersionDialog(Dialog):
     """Change the loader version of an existing instance (any exact version, or back to the newest)."""
 
@@ -2448,7 +2526,7 @@ class NewInstanceDialog(Dialog):
         self.name.insert(0, "My Instance")
         self.name.pack(fill="x", padx=20)
         label(self, "Minecraft version (pick or type any)", 12, color=MUTED).pack(anchor="w", padx=20, pady=(14, 2))
-        self.mc = ctk.StringVar(value=MC_VERSIONS[0])
+        self.mc = ctk.StringVar(value=MC_DEFAULT)
         self.mc_box = ctk.CTkComboBox(self, variable=self.mc, values=MC_VERSIONS, height=34, command=lambda v: self.reload())
         self.mc_box.pack(fill="x", padx=20)
         self.mc_box.bind("<FocusOut>", lambda e: self.reload())
@@ -2838,6 +2916,7 @@ class App(ctk.CTk):
         self.images = ImageStore(self)
         self.logs, self.panels, self.icon_urls, self.icon_waiters = [], [], {}, []
         self.running = self.busy_addons = self.busy_pack = False
+        self.pack_filter = {}                 # Minecraft version / loader chosen on the Modpacks page
         self._toast_id = None
         self.title("Supersonic Client")
         set_window_icon(self)
@@ -3183,11 +3262,16 @@ class App(ctk.CTk):
         dash.progress.place_forget()
         dash.refresh_chips()
 
-    def install_pack(self, pack, local_file=None):
+    def install_pack(self, pack, local_file=None, version=None, use_filter=True):
+        """version = exact build from the Versions dialog. Otherwise the Minecraft version / loader chosen in the
+        Modpacks filters is honoured (before, the newest build was installed whatever you had picked)."""
         if self.busy_pack:
             return self.toast("Another modpack is installing...", AMBER)
         self.busy_pack = True
-        self.toast(f"Installing {pack['title'] if pack else 'modpack'}...")
+        flt = self.pack_filter if use_filter and not version else {}
+        mc, loader = flt.get("mc"), flt.get("loader")
+        self.toast(f"Installing {pack['title'] if pack else 'modpack'}" + (f" ({version['number']})" if version else
+                   f" for Minecraft {mc}" if mc else "") + "...")
 
         def work():
             try:
@@ -3195,7 +3279,7 @@ class App(ctk.CTk):
                 if local_file:
                     inst, skipped = self.packs.import_file(local_file, status, lambda f: None)
                 else:
-                    inst, skipped = self.packs.install(pack, status, lambda f: None)
+                    inst, skipped = self.packs.install(pack, status, lambda f: None, version, mc, loader)
                 self.cfg.set("selected_instance", inst.name)
                 self.log(f"Installed modpack {inst.name}")
                 msg = f"✓ {inst.name} installed"

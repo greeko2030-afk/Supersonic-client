@@ -4,10 +4,16 @@
 * VideoPlayer - decodes frames in a background thread at the video's real speed (OpenCV), reports progress 0..1.
 * IntroOverlay - full-window overlay (Tk) that shows the frames, the text and the percentage, Skip button / Esc / click.
 
-Without OpenCV or without a downloaded video the app simply starts normally.
+* Sound       - OpenCV only decodes pictures, so the audio track is extracted ONCE to a wav (ffmpeg from the
+                imageio-ffmpeg package, or an ffmpeg on PATH) and played with winsound next to the frames.
+
+Without OpenCV or without a downloaded video the app simply starts normally; without ffmpeg it plays silently.
 """
 import json
+import platform
 import re
+import shutil
+import subprocess
 import threading
 import time
 import tkinter as tk
@@ -22,10 +28,78 @@ try:
     import cv2
 except ImportError:                      # pragma: no cover - the intro is optional
     cv2 = None
+try:
+    import winsound                      # Windows only, part of Python
+except ImportError:                      # pragma: no cover
+    winsound = None
 
 INTRO_DIR = B.APP_DIR / "intro"
 INTRO_STATE = INTRO_DIR / "intro.json"
+INTRO_WAV = INTRO_DIR / "intro.wav"
+NO_AUDIO = INTRO_DIR / "intro.noaudio"       # marker: this video has no audio track / ffmpeg failed (do not retry)
 VIDEO_EXTS = (".mp4", ".webm", ".mov", ".mkv", ".avi", ".m4v")
+
+
+def ffmpeg_exe():
+    """ffmpeg binary: bundled by the imageio-ffmpeg package, else one on PATH, else None."""
+    try:
+        import imageio_ffmpeg
+        return imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception:                    # noqa: BLE001 - package missing / binary missing
+        return shutil.which("ffmpeg")
+
+
+def extract_audio(video, timeout=30):
+    """Audio track of the intro video as a wav (made once, reused). None = silent intro."""
+    video = Path(video)
+    try:
+        newest = video.stat().st_mtime
+        if INTRO_WAV.is_file() and INTRO_WAV.stat().st_mtime >= newest and INTRO_WAV.stat().st_size > 1000:
+            return INTRO_WAV
+        if NO_AUDIO.is_file() and NO_AUDIO.stat().st_mtime >= newest:
+            return None
+        exe = ffmpeg_exe()
+        if not exe:
+            return None                   # not remembered: installing imageio-ffmpeg later fixes it
+        INTRO_DIR.mkdir(parents=True, exist_ok=True)
+        tmp = INTRO_WAV.with_suffix(".tmp.wav")
+        r = subprocess.run([exe, "-y", "-v", "error", "-i", str(video), "-vn", "-ac", "2", "-ar", "44100",
+                            "-c:a", "pcm_s16le", str(tmp)], capture_output=True, timeout=timeout,
+                           creationflags=B.NO_WINDOW)
+        if r.returncode == 0 and tmp.is_file() and tmp.stat().st_size > 1000:
+            tmp.replace(INTRO_WAV)
+            return INTRO_WAV
+        tmp.unlink(missing_ok=True)
+        NO_AUDIO.write_text("no audio track", "utf-8")
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return None
+
+
+class Sound:
+    """Plays the wav asynchronously (Windows). No-op elsewhere."""
+
+    @staticmethod
+    def available():
+        return winsound is not None and platform.system() == "Windows"
+
+    @staticmethod
+    def play(path):
+        if not Sound.available():
+            return False
+        try:
+            winsound.PlaySound(str(path), winsound.SND_FILENAME | winsound.SND_ASYNC)
+            return True
+        except Exception:                # noqa: BLE001
+            return False
+
+    @staticmethod
+    def stop():
+        if Sound.available():
+            try:
+                winsound.PlaySound(None, winsound.SND_PURGE)
+            except Exception:            # noqa: BLE001
+                pass
 
 
 class IntroStore:
@@ -70,6 +144,8 @@ class IntroStore:
                         continue
                     INTRO_STATE.write_text(json.dumps({"etag": etag, "file": str(dest), "path": path,
                                                        "time": time.time()}), "utf-8")
+                    if self.cfg.get("intro_sound", True):
+                        extract_audio(dest)               # ready for the next start
                     return dest
                 return self.cached()
             except Exception:            # noqa: BLE001 - offline / no video yet: start the app without an intro
@@ -168,9 +244,10 @@ def percent_for(progress):
 class IntroOverlay(tk.Frame):
     """Covers the whole window while the intro plays. on_close() is called exactly once when it ends or is skipped."""
 
-    def __init__(self, app, player, on_close):
+    def __init__(self, app, player, on_close, audio=None):
         super().__init__(app, bg="#000000", highlightthickness=0)
         self.app, self.player, self.on_close, self.closed = app, player, on_close, False
+        self.audio = audio
         self.screen = tk.Label(self, bg="#000000", bd=0, highlightthickness=0)
         self.screen.place(relx=0, rely=0, relwidth=1, relheight=1)
         bar = tk.Frame(self, bg="#000000")
@@ -190,6 +267,8 @@ class IntroOverlay(tk.Frame):
         self.place(relx=0, rely=0, relwidth=1, relheight=1)
         self.lift()
         self._photo, self._shown, self._last_pct = None, None, 0
+        if self.audio:
+            Sound.play(self.audio)                       # starts together with the first frames
         self.after(10, self.tick)
 
     def tick(self):
@@ -221,6 +300,7 @@ class IntroOverlay(tk.Frame):
             return
         self.closed = True
         self.player.stop()
+        Sound.stop()                                     # skipped / finished: silence
         try:
             self.app.unbind("<Escape>")
         except Exception:                # noqa: BLE001
@@ -238,10 +318,18 @@ def start_intro(app, on_close=lambda: None):
     video = store.cached()
     if not video:
         return False
+    audio = None
+    if app.cfg.get("intro_sound", True) and Sound.available():
+        audio = extract_audio(video, timeout=12)         # instant when the wav already exists
+        if audio is None and not ffmpeg_exe() and not NO_AUDIO.is_file():
+            try:
+                app.log("Intro sound needs ffmpeg: run  pip install imageio-ffmpeg")
+            except Exception:            # noqa: BLE001
+                pass
     player = VideoPlayer(video)
     try:
         player.start()
     except Exception:                    # noqa: BLE001
         return False
-    IntroOverlay(app, player, on_close)
+    IntroOverlay(app, player, on_close, audio)
     return True
