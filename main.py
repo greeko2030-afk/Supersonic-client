@@ -1935,7 +1935,7 @@ class SettingsPage(Page):
                  lambda: B.open_path(B.MC_ROOT), {}),
                 ("Automatically Install Java", "Install recommended Java if missing.", "switch", "auto_java", None, {}),
                 ("Use Native Libraries", "Use native libraries for better performance.", "switch", "native_libs", None, {}),
-                ("Renderer", "OpenGL = normal. Vulkan (VulkanMod) = separate mod set. Vulkan (Zink) = Linux, all mods and shaders work.", "menu", "renderer",
+                ("Renderer", "OpenGL = normal. Vulkan (Zink) = Linux: whole game on Vulkan, every mod and Iris shader works (recommended). Vulkan (VulkanMod) = experimental, no shaders yet.", "menu", "renderer",
                  ["OpenGL", "Vulkan (VulkanMod)", "Vulkan (Zink)"], {}),
                 ("Vulkan: Skip Renderer Mods", "Auto = skip Sodium/Iris-type mods (safe). Off = load every mod (experimental, game may not start).", "menu", "vulkan_skip_mods",
                  ["Auto (safe)", "Off (load all)"], {}),
@@ -3205,6 +3205,9 @@ class App(ctk.CTk):
                 self.mgr.save()
                 self.ui(dash.set_status, "Game is running!", GREEN)
                 self.log(f"Launched {inst.name} ({inst.mc})")
+                self.launcher.watch_renderer(
+                    proc, inst.dir / "launcher_output.log", self.cfg.get("renderer"),
+                    lambda msg, ok: (self.log(msg), None if ok else self.ui(self.toast, msg, AMBER)))
                 if proc.translation:
                     self.log("Rendering: OpenGL → D3D12 translation")
                 elif proc.translation_note and self.cfg.get("translation_mode") != "OpenGL":

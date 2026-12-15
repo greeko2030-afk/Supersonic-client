@@ -63,7 +63,7 @@ DEFAULTS = {
     "language": "English", "theme": "Dark (Default)", "start_with_windows": False,
     "minimize_to_tray": True, "confirm_exit": True, "preload_assets": True, "smart_memory": True,
     "optimize_launcher": True, "java_version": "Auto (Recommended)", "auto_java": True, "native_libs": True,
-    "renderer": "OpenGL", "vulkan_mod_repo": "sabikmahmud772-max/supersonic-vulkan-mod",
+    "renderer": "Vulkan (Zink)" if sys.platform.startswith("linux") else "OpenGL", "vulkan_mod_repo": "sabikmahmud772-max/supersonic-vulkan-mod",
     # Vulkan profile: "Auto (safe)" skips renderer-replacing mods (Sodium/Iris...), "Off (load all)" skips nothing
     "vulkan_skip_mods": "Auto (safe)", "vulkan_gl_translation": False,
     "keep_launcher_open": True, "check_updates": True, "download_updates": True,
@@ -1011,6 +1011,7 @@ VULKAN_SHARED = ("saves", "resourcepacks", "shaderpacks", "screenshots", "config
 VULKAN_BLOCK = ("sodium", "iris", "embeddium", "rubidium", "oculus", "optifine", "canvas", "indium",
                 "reeses-sodium-options", "immediatelyfast", "supersonic-d3d12")
 
+ZINK_DRIVER_CACHE_BYTES = 8 * 1024 ** 3
 SKIP_AUTO = "Auto (safe)"
 SKIP_OFF = "Off (load all)"
 TRANSLATED_MAX_BYTES = 2 * 1024 ** 3                     # translated-shader cache is pruned above this size
@@ -1055,7 +1056,8 @@ def shader_settings_fingerprint(game_dir):
     return h.hexdigest()[:16]
 
 
-def prune_translated_cache(root, max_bytes=TRANSLATED_MAX_BYTES, max_age_days=TRANSLATED_MAX_AGE_DAYS, now=None):
+def prune_translated_cache(root, max_bytes=TRANSLATED_MAX_BYTES, max_age_days=TRANSLATED_MAX_AGE_DAYS, now=None,
+                           pattern="*.spv"):
     """Cache entries are named by the hash of their source, so an entry of an old shader setting is never read
     again. Remove the ones not touched for max_age_days, then the oldest until the folder fits max_bytes."""
     root = Path(root)
@@ -1063,8 +1065,10 @@ def prune_translated_cache(root, max_bytes=TRANSLATED_MAX_BYTES, max_age_days=TR
         return 0
     now = now if now is not None else time.time()
     files = []
-    for p in root.rglob("*.spv"):
+    for p in root.rglob(pattern):
         try:
+            if not p.is_file():
+                continue
             st = p.stat()
             files.append((st.st_mtime, st.st_size, p))
         except OSError:
@@ -1392,15 +1396,59 @@ class ZinkProfile:
             status("Zink not found. Install Mesa + a Vulkan driver (pacman -S mesa vulkan-radeon); starting with OpenGL")
             return None
         cache = VULKAN_CACHE / "mesa"
-        cache.mkdir(parents=True, exist_ok=True)
+        driver = VULKAN_CACHE / "driver"
+        for d in (cache, driver):
+            d.mkdir(parents=True, exist_ok=True)
+        try:                                               # NVIDIA's cache is never cleaned by the driver: we do it
+            prune_translated_cache(driver, max_bytes=ZINK_DRIVER_CACHE_BYTES, max_age_days=90, pattern="*")
+        except Exception:                                  # noqa: BLE001 - cache upkeep never blocks the game
+            pass
         status("Renderer: Vulkan via Zink")
         return {
             "__GLX_VENDOR_LIBRARY_NAME": "mesa",           # use Mesa's GL even when a vendor driver is installed
             "MESA_LOADER_DRIVER_OVERRIDE": "zink",
             "GALLIUM_DRIVER": "zink",
-            "MESA_SHADER_CACHE_DIR": str(cache),          # translated shaders live here, not in ~/.cache
-            "MESA_SHADER_CACHE_MAX_SIZE": "4G",
+            # Zink translates once (GLSL -> NIR -> SPIR-V); these caches keep the result for the next start.
+            # A changed shader setting changes the shader text, so only that shader is translated again.
+            "MESA_SHADER_CACHE_DIR": str(cache),
+            "MESA_SHADER_CACHE_MAX_SIZE": "8G",
+            "__GL_SHADER_DISK_CACHE": "1",                 # NVIDIA driver: compiled Vulkan pipelines
+            "__GL_SHADER_DISK_CACHE_PATH": str(driver),
+            "__GL_SHADER_DISK_CACHE_SIZE": str(ZINK_DRIVER_CACHE_BYTES),
+            "__GL_SHADER_DISK_CACHE_SKIP_CLEANUP": "1",
         }
+
+
+def detect_renderer(text):
+    """Game log -> ("zink" | "opengl" | "vulkan" | None, renderer name). Minecraft prints 'OpenGL Renderer: ...',
+    and under Zink that string starts with 'zink Vulkan ...'."""
+    m = re.search(r"OpenGL Renderer: (.+)", text or "")
+    if m:
+        name = m.group(1).strip()
+        return ("zink" if "zink" in name.lower() else "opengl"), name
+    m = re.search(r"Renderer: (Vulkan[^\r\n]*)", text or "")
+    if m:
+        return "vulkan", m.group(1).strip()
+    return None, ""
+
+
+def renderer_report(expected, text):
+    """Chosen renderer vs what the game really uses -> (message, ok), or None while the log has no answer yet."""
+    kind, name = detect_renderer(text)
+    if kind is None:
+        return None
+    exp = str(expected or "OpenGL").lower()
+    if "zink" in exp:
+        if kind == "zink":
+            return f"Rendering: Vulkan via Zink ({name})", True
+        return (f"Zink is NOT active: the game runs on OpenGL ({name}). Install Mesa with Zink "
+                "(sudo pacman -S mesa, NVIDIA: nvidia-utils) and start again", False)
+    if exp.startswith("vulkan"):
+        if kind == "opengl":
+            return (f"Vulkan is NOT active: the game runs on OpenGL ({name}). "
+                    "Check that VulkanMod is in the Vulkan mods folder", False)
+        return f"Rendering: {name}", True
+    return (f"Rendering: OpenGL ({name})", True) if kind == "opengl" else (f"Rendering: {name}", True)
 
 
 # ----------------------------------------------------------------------------
@@ -3231,6 +3279,26 @@ class Launcher:
         except Exception as exc:                               # noqa: BLE001
             self.translation.tlog(f"shader cache store failed: {exc}")
             return 0
+
+    def watch_renderer(self, proc, log_path, expected, notify, timeout=240):
+        """Tell the player which renderer the game really started with (Zink/Vulkan silently falls back to OpenGL
+        when Mesa or the driver is missing). notify(message, ok) is called once."""
+        def job():
+            end = time.time() + timeout
+            while proc.poll() is None and time.time() < end:
+                time.sleep(3)
+                try:
+                    text = Path(log_path).read_text("utf-8", "replace")
+                except OSError:
+                    continue
+                rep = renderer_report(expected, text)
+                if rep:
+                    try:
+                        notify(rep[0], rep[1])
+                    except Exception:                      # noqa: BLE001 - a message must never hurt the game
+                        pass
+                    return
+        threading.Thread(target=job, daemon=True).start()
 
     def watch_translated(self, proc, log_path, quiet_seconds=180):
         """D3D12 can hang the GPU driver: the game then never shows a window and the PC may freeze.
