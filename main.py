@@ -1939,6 +1939,7 @@ class SettingsPage(Page):
                  ["OpenGL", "Vulkan (VulkanMod)", "Vulkan (Zink)"], {}),
                 ("Vulkan: Skip Renderer Mods", "Auto = skip Sodium/Iris-type mods (safe). Off = load every mod (experimental, game may not start).", "menu", "vulkan_skip_mods",
                  ["Auto (safe)", "Off (load all)"], {}),
+                ("Zink: Save SPIR-V", "Experimental: keep the SPIR-V that Zink generates in the Supersonic cache (uses some disk, for inspection and the future native backend).", "switch", "zink_capture_spirv", None, {}),
                 ("Vulkan: GL Translation", "Experimental: route mods' direct OpenGL calls to the Vulkan translation layer.", "switch", "vulkan_gl_translation", None, {}),
                 ("Launcher Visibility", "Keep launcher open while Minecraft is running.", "switch", "keep_launcher_open", None, {})]),
             ("LAUNCHER SETTINGS", [
@@ -3233,6 +3234,7 @@ class App(ctk.CTk):
                 else:
                     self.ui(dash.set_status, "Game closed", CYAN)
                 self.bg(lambda: self.launcher.finish_shaders(proc, inst))   # keep compiled shaders with their settings
+                self.bg(lambda: self.launcher.finish_zink_capture(inst))    # Zink's SPIR-V -> our cache (if enabled)
                 early_crash = bool(proc.returncode) and lived < 25
                 if early_crash and self.launcher.translation.record_launch(proc.translation, True):
                     retry = True                         # Auto mode: D3D12 crashed, run again with plain OpenGL

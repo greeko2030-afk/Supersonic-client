@@ -65,7 +65,7 @@ DEFAULTS = {
     "optimize_launcher": True, "java_version": "Auto (Recommended)", "auto_java": True, "native_libs": True,
     "renderer": "Vulkan (Zink)" if sys.platform.startswith("linux") else "OpenGL", "vulkan_mod_repo": "sabikmahmud772-max/supersonic-vulkan-mod",
     # Vulkan profile: "Auto (safe)" skips renderer-replacing mods (Sodium/Iris...), "Off (load all)" skips nothing
-    "vulkan_skip_mods": "Auto (safe)", "vulkan_gl_translation": False,
+    "vulkan_skip_mods": "Auto (safe)", "vulkan_gl_translation": False, "zink_capture_spirv": False,
     "keep_launcher_open": True, "check_updates": True, "download_updates": True,
     "beta_updates": False, "analytics": False, "crash_reports": True, "download_limit": "Unlimited",
     "max_connections": 16, "verify_downloads": True, "delete_temp": "Always", "cloud_sync": True,
@@ -1416,7 +1416,33 @@ class ZinkProfile:
             "__GL_SHADER_DISK_CACHE_PATH": str(driver),
             "__GL_SHADER_DISK_CACHE_SIZE": str(ZINK_DRIVER_CACHE_BYTES),
             "__GL_SHADER_DISK_CACHE_SKIP_CLEANUP": "1",
+            **({"ZINK_DEBUG": "spirv"} if self.cfg.get("zink_capture_spirv") else {}),   # opt-in: keep Zink's SPIR-V
         }
+
+
+ZINK_SPIRV_MAX_BYTES = 1024 ** 3
+
+
+def harvest_zink_spirv(game_dir, dest_root, fingerprint):
+    """ZINK_DEBUG=spirv makes Zink write every SPIR-V module it generates as dumpNN.spv into the game folder.
+    Move them into <dest_root>/<shader settings fingerprint>/<sha1>.spv (same shader = same file) and keep the
+    game folder clean. Returns how many new modules were stored."""
+    game_dir, dest = Path(game_dir), Path(dest_root) / str(fingerprint)
+    stored = 0
+    for f in sorted(game_dir.glob("dump[0-9]*.spv")):
+        try:
+            data = f.read_bytes()
+            if len(data) < 20 or data[:4] != b"\x03\x02\x23\x07":      # SPIR-V magic number (little endian)
+                continue
+            target = dest / (hashlib.sha1(data).hexdigest() + ".spv")
+            if not target.exists():
+                dest.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(data)
+                stored += 1
+            f.unlink()
+        except OSError:
+            continue
+    return stored
 
 
 def detect_renderer(text):
@@ -3279,6 +3305,15 @@ class Launcher:
         except Exception as exc:                               # noqa: BLE001
             self.translation.tlog(f"shader cache store failed: {exc}")
             return 0
+
+    def finish_zink_capture(self, inst):
+        """After a Zink game: move the SPIR-V Zink wrote into our cache (only when the capture setting is on)."""
+        if not (self.cfg.get("zink_capture_spirv") and "zink" in str(self.cfg.get("renderer") or "").lower()):
+            return 0
+        root = VULKAN_CACHE / "zink-spirv"
+        n = harvest_zink_spirv(inst.dir, root, shader_settings_fingerprint(inst.dir))
+        prune_translated_cache(root, max_bytes=ZINK_SPIRV_MAX_BYTES, max_age_days=60)
+        return n
 
     def watch_renderer(self, proc, log_path, expected, notify, timeout=240):
         """Tell the player which renderer the game really started with (Zink/Vulkan silently falls back to OpenGL
