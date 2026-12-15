@@ -2,7 +2,7 @@
 # Supersonic Client installer (CachyOS / Arch Linux)
 set -euo pipefail
 
-REPO="greeko2030-afk/Supersonic-client"
+REPO="sabikmahmud772-max/Supersonic-client"
 APP="supersonic-client"
 APPIMAGE_URL="https://github.com/${REPO}/releases/download/linux-latest/${APP}-linux.AppImage"
 ICON_URL="https://raw.githubusercontent.com/${REPO}/main/1000084689.png"
@@ -25,6 +25,12 @@ uninstall() {
 if ! command -v curl >/dev/null 2>&1; then
   echo "curl not found, installing it (sudo required)..."
   sudo pacman -S --needed --noconfirm curl
+fi
+
+# AppImages need libfuse2; Arch/CachyOS does not install it by default
+if ! ldconfig -p 2>/dev/null | grep -q 'libfuse\.so\.2'; then
+  echo "libfuse2 not found, installing fuse2 (sudo required)..."
+  sudo pacman -S --needed --noconfirm fuse2
 fi
 
 mkdir -p "$BIN_DIR" "$APP_DIR" "$ICON_DIR"
@@ -58,6 +64,7 @@ DESK
 command -v update-desktop-database >/dev/null && update-desktop-database "$APP_DIR" || true
 
 echo "✔ Done! Look for 'Supersonic Client' in your app menu."
+echo "ℹ If it does not open, run it from a terminal to see the error: $TARGET"
 case ":$PATH:" in
   *":$BIN_DIR:"*) ;;
   *) echo "ℹ $BIN_DIR is not in your PATH; use the full path to run it from a terminal." ;;
