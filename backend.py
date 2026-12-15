@@ -6,6 +6,7 @@ import platform
 import re
 import shutil
 import stat
+from struct import error as struct_error
 import subprocess
 import sys
 import threading
@@ -62,6 +63,9 @@ DEFAULTS = {
     "language": "English", "theme": "Dark (Default)", "start_with_windows": False,
     "minimize_to_tray": True, "confirm_exit": True, "preload_assets": True, "smart_memory": True,
     "optimize_launcher": True, "java_version": "Auto (Recommended)", "auto_java": True, "native_libs": True,
+    "renderer": "OpenGL", "vulkan_mod_repo": "sabikmahmud772-max/supersonic-vulkan-mod",
+    # Vulkan profile: "Auto (safe)" skips renderer-replacing mods (Sodium/Iris...), "Off (load all)" skips nothing
+    "vulkan_skip_mods": "Auto (safe)", "vulkan_gl_translation": False,
     "keep_launcher_open": True, "check_updates": True, "download_updates": True,
     "beta_updates": False, "analytics": False, "crash_reports": True, "download_limit": "Unlimited",
     "max_connections": 16, "verify_downloads": True, "delete_temp": "Always", "cloud_sync": True,
@@ -999,6 +1003,407 @@ class D3D12Mod:
 
 
 # ----------------------------------------------------------------------------
+# Vulkan profile: a separate game folder, so the main mods/ folder is never touched
+# ----------------------------------------------------------------------------
+VULKAN_CACHE = CACHE_DIR / "vulkan"                      # translated shaders (SPIR-V) + downloaded Vulkan jars
+VULKAN_SHARED = ("saves", "resourcepacks", "shaderpacks", "screenshots", "config", "options.txt", "servers.dat")
+# mods that replace Minecraft's OpenGL renderer: they cannot run next to a Vulkan renderer
+VULKAN_BLOCK = ("sodium", "iris", "embeddium", "rubidium", "oculus", "optifine", "canvas", "indium",
+                "reeses-sodium-options", "immediatelyfast", "supersonic-d3d12")
+
+SKIP_AUTO = "Auto (safe)"
+SKIP_OFF = "Off (load all)"
+TRANSLATED_MAX_BYTES = 2 * 1024 ** 3                     # translated-shader cache is pruned above this size
+TRANSLATED_MAX_AGE_DAYS = 45
+
+
+def vulkan_skips(jar_name, policy):
+    """True when a mod jar must stay out of the Vulkan profile (it is never deleted, only not linked)."""
+    if str(policy or SKIP_AUTO).lower().startswith("off"):
+        return False
+    return jar_name.lower().startswith(VULKAN_BLOCK)
+
+
+def shader_settings_fingerprint(game_dir):
+    """Hash of everything that changes what a shader pack compiles to: the packs themselves (name/size/mtime),
+    their option files (shaderpacks/<pack>.txt) and the selected pack (config/iris.properties, optionsshaders.txt).
+    A different value means 'shader settings changed -> translate again'."""
+    h = hashlib.sha256()
+    sp = Path(game_dir) / "shaderpacks"
+    if sp.is_dir():
+        for p in sorted(sp.iterdir(), key=lambda x: x.name):
+            try:
+                if p.is_file() and p.suffix.lower() in (".txt", ".zip"):
+                    st = p.stat()
+                    h.update(f"{p.name}|{st.st_size}|".encode())
+                    if p.suffix.lower() == ".txt":          # option file: content matters, not the mtime
+                        h.update(p.read_bytes())
+                    else:
+                        h.update(str(int(st.st_mtime)).encode())
+                elif p.is_dir():
+                    newest = max((q.stat().st_mtime for q in p.rglob("*") if q.is_file()), default=0)
+                    h.update(f"{p.name}/|{int(newest)}".encode())
+            except OSError:
+                continue
+    for rel in ("config/iris.properties", "optionsshaders.txt"):
+        f = Path(game_dir) / rel
+        try:
+            if f.is_file():
+                h.update(rel.encode() + f.read_bytes())
+        except OSError:
+            continue
+    return h.hexdigest()[:16]
+
+
+def prune_translated_cache(root, max_bytes=TRANSLATED_MAX_BYTES, max_age_days=TRANSLATED_MAX_AGE_DAYS, now=None):
+    """Cache entries are named by the hash of their source, so an entry of an old shader setting is never read
+    again. Remove the ones not touched for max_age_days, then the oldest until the folder fits max_bytes."""
+    root = Path(root)
+    if not root.is_dir():
+        return 0
+    now = now if now is not None else time.time()
+    files = []
+    for p in root.rglob("*.spv"):
+        try:
+            st = p.stat()
+            files.append((st.st_mtime, st.st_size, p))
+        except OSError:
+            continue
+    removed = 0
+    keep = []
+    for mtime, size, p in files:
+        if now - mtime > max_age_days * 86400:
+            try:
+                p.unlink()
+                removed += 1
+            except OSError:
+                keep.append((mtime, size, p))
+        else:
+            keep.append((mtime, size, p))
+    total = sum(x[1] for x in keep)
+    for mtime, size, p in sorted(keep):
+        if total <= max_bytes:
+            break
+        try:
+            p.unlink()
+            total -= size
+            removed += 1
+        except OSError:
+            pass
+    return removed
+
+
+# GL functions VulkanMod itself emulates (Mixins on LWJGL's GL11/GL14/GL15/GL30 + GlStateManager, VulkanMod dev branch).
+# Any other direct LWJGL GL call from a mod reaches a window that has no OpenGL context under VulkanMod.
+VULKANMOD_GL = {
+    "GL11": {"glBindTexture", "glBlendFunc", "glClear", "glClearColor", "glClearDepth", "glCopyTexSubImage2D",
+             "glDeleteTextures", "glDepthFunc", "glDepthMask", "glDisable", "glEnable", "glFinish", "glGenTextures",
+             "glGetError", "glGetInteger", "glGetTexImage", "glGetTexLevelParameteri", "glGetTexParameteri", "glHint",
+             "glIsEnabled", "glLineWidth", "glPixelStorei", "glPolygonOffset", "glScissor", "glTexImage2D",
+             "glTexParameterf", "glTexParameteri", "glTexSubImage2D", "glViewport"},
+    "GL14": {"glBlendFuncSeparate"},
+    "GL15": {"glBindBuffer", "glBufferData", "glDeleteBuffers", "glGenBuffers", "glMapBuffer", "glUnmapBuffer"},
+    "GL30": {"glBindFramebuffer", "glBindRenderbuffer", "glBlitFramebuffer", "glCheckFramebufferStatus",
+             "glDeleteFramebuffers", "glDeleteRenderbuffers", "glFramebufferRenderbuffer", "glFramebufferTexture2D",
+             "glGenFramebuffers", "glGenRenderbuffers", "glGenerateMipmap", "glRenderbufferStorage"},
+}
+_GL_OWNER = re.compile(r"^org/lwjgl/opengl/(GL\d+C?|ARB\w+|EXT\w+|NV\w+|KHR\w+|AMD\w+|INTEL\w+)$")
+
+
+def class_gl_calls(data):
+    """Direct LWJGL OpenGL calls of one .class file -> {"GL20.glUseProgram", ...}. Reads the constant pool only."""
+    import struct
+    if data[:4] != b"\xca\xfe\xba\xbe":
+        return set()
+    count = struct.unpack(">H", data[8:10])[0]
+    pos, i = 10, 1
+    utf, cls, nat, refs = {}, {}, {}, []
+    while i < count:
+        tag = data[pos]
+        if tag == 1:
+            ln = struct.unpack(">H", data[pos + 1:pos + 3])[0]
+            utf[i] = data[pos + 3:pos + 3 + ln].decode("utf-8", "replace")
+            pos += 3 + ln
+        elif tag in (3, 4):
+            pos += 5
+        elif tag in (5, 6):
+            pos += 9
+            i += 1
+        elif tag == 7:
+            cls[i] = struct.unpack(">H", data[pos + 1:pos + 3])[0]
+            pos += 3
+        elif tag in (8, 16, 19, 20):
+            pos += 3
+        elif tag in (9, 10, 11):
+            if tag != 9:
+                refs.append(struct.unpack(">HH", data[pos + 1:pos + 5]))
+            pos += 5
+        elif tag == 12:
+            nat[i] = struct.unpack(">HH", data[pos + 1:pos + 5])
+            pos += 5
+        elif tag == 15:
+            pos += 4
+        elif tag in (17, 18):
+            pos += 5
+        else:
+            return set()
+        i += 1
+    out = set()
+    for c, n in refs:
+        owner = utf.get(cls.get(c), "")
+        m = _GL_OWNER.match(owner)
+        name = utf.get(nat.get(n, (0, 0))[0], "")
+        if m and name.startswith("gl"):
+            out.add(f"{m.group(1).rstrip('C') if m.group(1).startswith('GL') else m.group(1)}.{name}")
+    return out
+
+
+def jar_gl_calls(path, _depth=0):
+    """All direct OpenGL calls in a mod jar (also jar-in-jar)."""
+    import io
+    found = set()
+    try:
+        with zipfile.ZipFile(path) as z:
+            for info in z.infolist():
+                n = info.filename
+                if n.endswith(".class") and info.file_size < 4_000_000:
+                    data = z.read(n)
+                    if b"org/lwjgl/opengl/" in data:
+                        found |= class_gl_calls(data)
+                elif n.endswith(".jar") and _depth == 0 and info.file_size < 80_000_000:
+                    found |= jar_gl_calls(io.BytesIO(z.read(n)), 1)
+    except (OSError, zipfile.BadZipFile, struct_error):
+        pass
+    return found
+
+
+def vulkan_unsupported_calls(calls):
+    """Calls VulkanMod does not emulate (these only work with OpenGL or Zink)."""
+    return sorted(c for c in calls if c.split(".", 1)[1] not in VULKANMOD_GL.get(c.split(".", 1)[0], ()))
+
+
+class VulkanProfile:
+    """Renderer = Vulkan: builds <instance>/vulkan/ (own mods/, shared worlds & settings) and returns it.
+
+    - OpenGL profile: unchanged, uses <instance>/mods exactly as before
+    - Vulkan profile: VulkanMod (renderer, from Modrinth) + the Supersonic Vulkan mod (shader translation + cache)
+      + a copy/link of your own mods, minus OpenGL-renderer mods (they are only skipped, never deleted)
+    """
+
+    def __init__(self, cfg):
+        self.cfg = cfg
+
+    def enabled(self):
+        r = str(self.cfg.get("renderer") or "OpenGL").lower()
+        return r.startswith("vulkan") and "zink" not in r
+
+    def supported(self, inst):
+        return inst.loader == "fabric" and inst.mc.startswith("1.21")
+
+    @staticmethod
+    def _link_dir(src, dst):
+        """dst -> src (symlink; on Windows a junction). Real data stays in the main folder."""
+        if dst.is_symlink() or dst.exists():
+            return
+        try:
+            os.symlink(src, dst, target_is_directory=src.is_dir())
+        except OSError:
+            if platform.system() == "Windows" and src.is_dir():
+                subprocess.run(["cmd", "/c", "mklink", "/J", str(dst), str(src)],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=NO_WINDOW)
+            elif src.is_file():
+                shutil.copy2(src, dst)
+
+    @staticmethod
+    def compat(jar):
+        """Direct OpenGL calls VulkanMod cannot emulate, for one mod jar. Result cached per jar content (own cache)."""
+        cdir = VULKAN_CACHE / "compat"
+        try:
+            key = file_sha1(jar)
+            f = cdir / f"{key}.json"
+            if f.is_file():
+                return json.loads(f.read_text("utf-8"))["unsupported"]
+        except OSError:
+            key, f = None, None
+        bad = vulkan_unsupported_calls(jar_gl_calls(jar))
+        if f is not None:
+            try:
+                cdir.mkdir(parents=True, exist_ok=True)
+                f.write_text(json.dumps({"jar": jar.name, "unsupported": bad}), "utf-8")
+            except OSError:
+                pass
+        return bad
+
+    def _modrinth_jar(self, slug, mc, status):
+        """Newest Fabric build of a Modrinth project for this Minecraft version -> cached jar path, or None."""
+        r = http_get(f"{MR_API}/project/{slug}/version",
+                     params={"loaders": '["fabric"]', "game_versions": json.dumps([mc])}, timeout=20)
+        r.raise_for_status()
+        for ver in r.json():
+            files = ver.get("files") or []
+            f = next((x for x in files if x.get("primary")), files[0] if files else None)
+            if f and f["filename"].endswith(".jar"):
+                dest = VULKAN_CACHE / "jars" / f"{slug}-{mc}" / f["filename"]
+                if not dest.is_file():
+                    status(f"Downloading {slug} for {mc}...")
+                    download(f["url"], dest, sha1=(f.get("hashes") or {}).get("sha1"))
+                return dest
+        return None
+
+    def _github_jar(self, mc, status):
+        """supersonic-vulkan-mod release 'mc-<version>' -> cached jar path, or None."""
+        repo = str(self.cfg.get("vulkan_mod_repo") or "").strip()
+        if not repo:
+            return None
+        r = http_get(f"https://api.github.com/repos/{repo}/releases/tags/mc-{mc}", timeout=20)
+        if r.status_code != 200:
+            return None
+        asset = next((a for a in r.json().get("assets", []) if a["name"].endswith(".jar")
+                      and not a["name"].endswith(("-sources.jar", "-dev.jar"))), None)
+        if not asset:
+            return None
+        dest = VULKAN_CACHE / "jars" / f"supersonic-vulkan-{mc}" / asset["name"]
+        if not dest.is_file():
+            status("Downloading the Supersonic Vulkan mod...")
+            download(asset["browser_download_url"], dest)
+        return dest
+
+    def prepare(self, inst, status):
+        """-> (game_dir, extra_jvm_args) or None (= start with OpenGL as usual)."""
+        if not (self.enabled() and self.supported(inst)):
+            return None
+        try:
+            vk = self._modrinth_jar("vulkanmod", inst.mc, status)
+        except Exception as exc:                          # noqa: BLE001 - offline / API down
+            status(f"Vulkan: cannot reach Modrinth ({exc}); starting with OpenGL")
+            return None
+        if not vk:
+            status(f"Vulkan renderer has no build for Minecraft {inst.mc}; starting with OpenGL")
+            return None
+        try:
+            ours = self._github_jar(inst.mc, status)      # optional: the game still runs on VulkanMod alone
+        except Exception:                                 # noqa: BLE001
+            ours = None
+
+        vdir = inst.dir / "vulkan"
+        mods = vdir / "mods"
+        mods.mkdir(parents=True, exist_ok=True)
+        for old in mods.iterdir():                        # rebuild: only files WE put here, never the main folder
+            if old.is_symlink() or old.is_file():
+                old.unlink()
+        skipped = 0
+        replacers = []                                    # renderer mods loaded anyway (skip = Off)
+        risky = {}
+        if inst.mods_dir.is_dir():
+            for jar in sorted(inst.mods_dir.glob("*.jar")):
+                if vulkan_skips(jar.name, self.cfg.get("vulkan_skip_mods")):
+                    skipped += 1
+                    continue
+                if jar.name.lower().startswith(VULKAN_BLOCK):
+                    replacers.append(jar.name)
+                try:
+                    bad = self.compat(jar)
+                    if bad:
+                        risky[jar.name] = bad
+                except Exception:                         # noqa: BLE001 - a scan problem never blocks a mod
+                    pass
+                try:
+                    os.symlink(jar, mods / jar.name)
+                except OSError:
+                    _link_or_copy(jar, mods / jar.name)
+        try:
+            (vdir / "compat_report.json").write_text(json.dumps(risky, indent=2), "utf-8")
+        except OSError:
+            pass
+        if risky:
+            names = ", ".join(sorted(n.rsplit(".", 1)[0] for n in risky)[:4])
+            status(f"Vulkan: {len(risky)} mod(s) call OpenGL directly ({names}...). If one misbehaves use Renderer = Vulkan (Zink)")
+        for jar in (vk, ours):
+            if jar:
+                _link_or_copy(jar, mods / jar.name)
+        for name in VULKAN_SHARED:                        # same worlds, packs and settings as the OpenGL profile
+            src = inst.dir / name
+            if name in ("options.txt", "servers.dat") and not src.exists():
+                continue
+            if name not in ("options.txt", "servers.dat"):
+                src.mkdir(parents=True, exist_ok=True)
+            self._link_dir(src, vdir / name)
+        if skipped:
+            status(f"Vulkan: {skipped} OpenGL-renderer mod(s) skipped (kept in your mods folder)")
+        if replacers:
+            status(f"Vulkan: loading {len(replacers)} renderer mod(s) next to VulkanMod (skip = Off). "
+                   "Sodium/Iris replace the same renderer, so the game may fail to start")
+        cache = VULKAN_CACHE / "translated"
+        cache.mkdir(parents=True, exist_ok=True)
+        args = ["-Dsupersonic.renderer=vulkan", f"-Dsupersonic.cache={cache}"]
+        if self.cfg.get("vulkan_gl_translation"):          # direct LWJGL GL calls of mods -> GL emulation
+            args.append("-Dsupersonic.glshim=true")
+        # shader settings (pack, option file, selected pack) changed since the last start -> translate again.
+        # Old entries are never read again (the cache key is the hash of the source) and are pruned by age/size.
+        try:
+            fp = shader_settings_fingerprint(vdir)
+            state = cache / "pack_state.json"
+            old_fp = None
+            if state.is_file():
+                old_fp = json.loads(state.read_text("utf-8")).get("fingerprint")
+            if fp != old_fp:
+                args.append("-Dsupersonic.prescan=true")
+                if old_fp is not None:
+                    status("Vulkan: shader settings changed, translating shaders again")
+            args.append(f"-Dsupersonic.packstate={fp}")
+            state.write_text(json.dumps({"fingerprint": fp}), "utf-8")
+            prune_translated_cache(cache)
+        except Exception:                                  # noqa: BLE001 - cache upkeep never blocks the game
+            pass
+        return vdir, args
+
+
+class ZinkProfile:
+    """Renderer = Vulkan (Zink), Linux: Mesa's Zink translates OpenGL -> Vulkan for the WHOLE game.
+
+    Every mod and every shader pack keeps working untouched (it still talks OpenGL; Zink turns it into Vulkan),
+    so the normal mods folder is used as it is. Only the translated-shader cache is separate:
+    ~/.supersonic/cache/vulkan/mesa. Needs Mesa (with Zink) + a Vulkan driver, e.g. Arch/CachyOS:
+    sudo pacman -S mesa vulkan-radeon   (or vulkan-intel / nvidia-utils)
+    """
+    DRI = ("/usr/lib/dri/zink_dri.so", "/usr/lib64/dri/zink_dri.so",
+           "/usr/lib/x86_64-linux-gnu/dri/zink_dri.so", "/usr/lib/aarch64-linux-gnu/dri/zink_dri.so")
+
+    def __init__(self, cfg):
+        self.cfg = cfg
+
+    def enabled(self):
+        return "zink" in str(self.cfg.get("renderer") or "").lower()
+
+    @classmethod
+    def installed(cls):
+        return (any(os.path.exists(p) for p in cls.DRI)
+                or any(Path(d).glob("libgallium*.so") for d in ("/usr/lib", "/usr/lib64", "/usr/lib/x86_64-linux-gnu")
+                       if Path(d).is_dir()))
+
+    def env(self, status):
+        """-> environment variables for the game process, or None (= OpenGL as usual)."""
+        if not self.enabled():
+            return None
+        if platform.system() != "Linux":
+            status("Vulkan (Zink) works on Linux only; starting with OpenGL")
+            return None
+        if not self.installed():
+            status("Zink not found. Install Mesa + a Vulkan driver (pacman -S mesa vulkan-radeon); starting with OpenGL")
+            return None
+        cache = VULKAN_CACHE / "mesa"
+        cache.mkdir(parents=True, exist_ok=True)
+        status("Renderer: Vulkan via Zink")
+        return {
+            "__GLX_VENDOR_LIBRARY_NAME": "mesa",           # use Mesa's GL even when a vendor driver is installed
+            "MESA_LOADER_DRIVER_OVERRIDE": "zink",
+            "GALLIUM_DRIVER": "zink",
+            "MESA_SHADER_CACHE_DIR": str(cache),          # translated shaders live here, not in ~/.cache
+            "MESA_SHADER_CACHE_MAX_SIZE": "4G",
+        }
+
+
+# ----------------------------------------------------------------------------
 # Launcher
 # ----------------------------------------------------------------------------
 def make_cb(status, progress):
@@ -1816,1096 +2221,4 @@ class Translation:
             self._d3d12 = d3d12_capable()
         return self._d3d12
 
-    # -- engine files ------------------------------------------------------------------
-    def _engine_sources(self):
-        dirs = [APP_DIR / "engine"]
-        if getattr(sys, "frozen", False):
-            dirs.append(Path(getattr(sys, "_MEIPASS", Path(sys.executable).parent)) / "engine")
-            dirs.append(Path(sys.executable).parent / "engine")
-        dirs += [Path(__file__).resolve().parent / "engine", Path.cwd() / "engine"]
-        return [d for d in dirs if d.is_dir()]
-
-    def engine_dir(self):
-        return self.root / "engine"
-
-    def engine_missing(self):
-        return [n for n in ENGINE_REQUIRED if not (self.engine_dir() / n).is_file()]
-
-    def engine_signature(self):
-        parts = []
-        for n in ENGINE_FILES:
-            p = self.engine_dir() / n
-            if p.is_file():
-                st = p.stat()
-                parts.append(f"{n}:{st.st_size}:{st.st_mtime_ns}")
-        return hashlib.sha1("|".join(parts).encode()).hexdigest()[:12]
-
-    @staticmethod
-    def _download_engine_file(repo, ref, item, dest):
-        """Download one engine file from GitHub, verified (git blob sha, or sha256 when stored with Git LFS)."""
-        quoted = requests.utils.quote(item["path"])
-        tmp = dest.with_name(f"{dest.name}.{uuid.uuid4().hex[:8]}.part")
-        try:
-            if int(item.get("size", 0)) < 400:                    # tiny file: maybe a Git LFS pointer
-                r = http_get(f"{GH_API}/repos/{repo}/git/blobs/{item['sha']}",
-                             headers={"Accept": "application/vnd.github.raw+json"})
-                r.raise_for_status()
-                if r.content.startswith(b"version https://git-lfs"):
-                    oid = re.search(rb"oid sha256:([0-9a-f]{64})", r.content).group(1).decode()
-                    url, digest, expected = f"{GH_MEDIA}/{repo}/{ref}/{quoted}", hashlib.sha256(), oid
-                else:
-                    tmp.write_bytes(r.content)
-                    url = None
-            else:
-                url = f"{GH_RAW}/{repo}/{ref}/{quoted}"
-                digest = hashlib.sha1(f"blob {item['size']}\0".encode())
-                expected = item["sha"]
-            if url:
-                with http_get(url, stream=True, timeout=60) as r:
-                    r.raise_for_status()
-                    with open(tmp, "wb") as f:
-                        for chunk in r.iter_content(1 << 18):
-                            f.write(chunk)
-                            digest.update(chunk)
-                if digest.hexdigest() != expected:
-                    raise IOError(f"Checksum mismatch for {dest.name}")
-            os.replace(tmp, dest)
-        finally:
-            tmp.unlink(missing_ok=True)
-
-    @staticmethod
-    def _extract_7z(archive, dest):
-        """Extract a .7z without bundling anything: Windows 10+ tar.exe (libarchive) -> 7-Zip -> py7zr."""
-        archive, dest = str(archive), str(dest)
-        Path(dest).mkdir(parents=True, exist_ok=True)
-        tools = []
-        windir = os.environ.get("SystemRoot", r"C:\Windows")
-        tools.append([str(Path(windir) / "System32" / "tar.exe"), "-xf", archive, "-C", dest])
-        for exe in (shutil.which("7z"), shutil.which("7za"), shutil.which("7zz"),
-                    r"C:\Program Files\7-Zip\7z.exe", r"C:\Program Files (x86)\7-Zip\7z.exe"):
-            if exe and Path(exe).is_file():
-                tools.append([exe, "x", "-y", f"-o{dest}", archive])
-        errors = []
-        for cmd in tools:
-            if not Path(cmd[0]).is_file() and not shutil.which(cmd[0]):
-                continue
-            try:
-                res = subprocess.run(cmd, capture_output=True, timeout=300, creationflags=NO_WINDOW)
-                if res.returncode == 0:
-                    return
-                errors.append(res.stderr.decode("utf-8", "replace")[-200:])
-            except (OSError, subprocess.SubprocessError) as exc:
-                errors.append(str(exc))
-        try:
-            import py7zr                                       # optional: pip install py7zr
-            with py7zr.SevenZipFile(archive) as z:
-                z.extractall(dest)
-            return
-        except ImportError:
-            pass
-        raise RuntimeError("Could not unpack the .7z (need Windows tar.exe or 7-Zip). " + " ".join(errors)[:200])
-
-    @staticmethod
-    def _download_7zr(dest):
-        """Official stand-alone 7-Zip console extractor (about 600 KB) - used when Windows tar.exe cannot read .7z."""
-        with http_get("https://www.7-zip.org/a/7zr.exe", stream=True, timeout=60) as r:
-            r.raise_for_status()
-            with open(dest, "wb") as f:
-                for chunk in r.iter_content(1 << 16):
-                    f.write(chunk)
-
-    def _mesa_assets(self):
-        """(tag, [{name, size, browser_download_url}]) of the newest mesa-dist-win release. GitHub API first; when it
-        is rate limited, read the public release web page instead (no limit like the API has)."""
-        try:
-            r = http_get(MESA_LATEST)
-            r.raise_for_status()
-            rel = r.json()
-            found = [a for a in rel.get("assets", []) if a["name"].lower().endswith((".7z", ".zip"))]
-            if found:
-                return rel.get("tag_name", "?"), found
-        except Exception as exc:                    # noqa: BLE001
-            self.tlog(f"release API unavailable ({exc}); reading the release web page")
-        home = MESA_HOME
-        r = http_get(f"{home}/releases/latest")
-        r.raise_for_status()
-        tag = r.url.rstrip("/").split("/")[-1]
-        page = http_get(f"{home}/releases/expanded_assets/{tag}")
-        page.raise_for_status()
-        assets = []
-        for href in dict.fromkeys(re.findall(r'href="(/pal1000/mesa-dist-win/releases/download/[^"]+)"', page.text)):
-            name = requests.utils.unquote(href.rsplit("/", 1)[-1])
-            if name.lower().endswith((".7z", ".zip")):
-                assets.append({"name": name, "size": 0, "browser_download_url": MESA_HOME.split("/pal1000")[0] + href})
-        return tag, assets
-
-    def _download_mesa(self, eng, status=None):
-        """Last resort: take the Mesa GLon12 files from the public mesa-dist-win release (x64 build)."""
-        if _host_arch() not in ("x64", "AMD64", "x86_64", "amd64"):
-            raise RuntimeError(f"No public Mesa build for {_host_arch()}")
-        tag, assets = self._mesa_assets()
-        names = ", ".join(a["name"] for a in assets) or "none"
-        self.tlog(f"mesa release {tag}: assets = {names}")
-
-        def score(a):                                   # prefer 'release' + 'msvc', never debug / development / pdb
-            n = a["name"].lower()
-            if any(bad in n for bad in ("debug", "devel", "pdb", "arm", "x86.", "-x86", "mingw")) and "msvc" not in n:
-                return -1
-            return (3 if "release" in n else 0) + (2 if "msvc" in n else 0) - (5 if any(b in n for b in ("debug", "devel", "pdb")) else 0)
-        asset = max(assets, key=score, default=None)
-        if not asset or score(asset) < 1:
-            raise RuntimeError(f"no usable Mesa archive in release (assets: {names})")
-        work = self.root / "download"
-        rmtree_safe(work)
-        work.mkdir(parents=True)
-        try:
-            if status:
-                status("Downloading Mesa D3D12 engine (about 60 MB)...")
-            self.tlog(f"downloading {asset['name']} ({asset['size']} bytes)")
-            arc = work / asset["name"]
-            with http_get(asset["browser_download_url"], stream=True, timeout=60) as resp:
-                resp.raise_for_status()
-                with open(arc, "wb") as f:
-                    for chunk in resp.iter_content(1 << 20):
-                        f.write(chunk)
-            if status:
-                status("Unpacking engine...")
-            out = work / "x"
-            if arc.suffix.lower() == ".zip":
-                with zipfile.ZipFile(arc) as z:
-                    z.extractall(out)
-            else:
-                try:
-                    self._extract_7z(arc, out)
-                except RuntimeError as first:
-                    self.tlog(f"extract failed ({first}); trying stand-alone 7zr.exe")
-                    exe = work / "7zr.exe"
-                    self._download_7zr(exe)
-                    res = subprocess.run([str(exe), "x", "-y", f"-o{out}", str(arc)], capture_output=True, timeout=300,
-                                         creationflags=NO_WINDOW)
-                    if res.returncode != 0:
-                        raise RuntimeError(f"7zr failed: {res.stderr.decode('utf-8', 'replace')[-150:]}") from first
-            found = {}
-            for name in ENGINE_FILES:                   # prefer files inside an x64 folder, any depth
-                hits = sorted((p for p in out.rglob(name) if p.is_file()),
-                              key=lambda p: (0 if any(part.lower() == "x64" for part in p.parts) else 1, len(p.parts)))
-                if hits:
-                    found[name] = hits[0]
-            if "opengl32.dll" not in found:
-                raise RuntimeError("opengl32.dll not found inside the Mesa archive")
-            for name, src in found.items():
-                shutil.copyfile(src, eng / name)
-            self.tlog(f"copied {', '.join(sorted(found))}; not in archive: "
-                      f"{', '.join(n for n in ENGINE_FILES if n not in found) or 'none'}")
-        finally:
-            rmtree_safe(work)
-
-    _engine_lock = threading.Lock()
-
-    def ensure_engine(self, status=None, force=False):
-        """Only ONE engine download runs at a time (start-up job, launch and the Download button used to collide)."""
-        if not Translation._engine_lock.acquire(blocking=force):
-            return self.engine_missing()                       # another job is already fetching the files
-        try:
-            return self._ensure_engine(status, force)
-        finally:
-            Translation._engine_lock.release()
-
-    def _ensure_engine(self, status=None, force=False):
-        """Fills the translation folder: bundled copy -> your GitHub repo (engine/) -> public Mesa build.
-        A failure is remembered (no network retry for a few hours) so launching never stalls on it.
-        Returns the list of still missing required files."""
-        eng = self.engine_dir()
-        eng.mkdir(parents=True, exist_ok=True)
-        for src_dir in self._engine_sources():
-            for name in ENGINE_FILES:
-                src, dst = src_dir / name, eng / name
-                if src.is_file() and src.stat().st_size > 0 and not (dst.is_file() and dst.stat().st_size == src.stat().st_size):
-                    shutil.copyfile(src, dst)
-        if not self.engine_missing():
-            return []
-        if not force and self.engine_failure():
-            self.tlog("skipping download: it failed recently (Settings > Translation Engine > Download retries now)")
-            return self.engine_missing()
-        reasons = []
-        repo = str(self.cfg.get("engine_repo") or "greeko2030-afk/Supersonic-Client")
-        if status:
-            status("Downloading D3D12 translation engine...")
-        for name in [n for n in ENGINE_FILES if not (eng / n).is_file()]:
-            try:
-                state, _ = gh_fetch_direct(repo, f"engine/{name}", eng / name)
-                self.tlog(f"repo engine/{name}: {state}")
-            except Exception as exc:               # noqa: BLE001
-                reasons.append(f"{repo}/{name}: {exc}")
-                self.tlog(f"repo engine/{name} download failed: {exc}")
-        if self.engine_missing():
-            try:
-                self._download_mesa(eng, status)
-            except Exception as exc:               # noqa: BLE001
-                reasons.append(f"Mesa: {exc}")
-                self.tlog(f"mesa download failed: {exc}")
-        missing = self.engine_missing()
-        if missing:
-            self._update_state(engine_fail={"v": 2, "time": time.time(), "reason": " | ".join(reasons)[:300] or "files missing"})
-        else:
-            self._update_state(engine_fail=None)
-        return missing
-
-    def warm(self, status=None):
-        """Background start-up job (Windows + D3D12 GPU): creates the folder, fetches the engine, builds the shadow JRE
-        so the FIRST game start is already translated. Safe to call repeatedly; never raises."""
-        try:
-            if not self.supported() or self.mode() == "OpenGL":
-                return False
-            self._prepare_root()
-            self._write_readme()
-            self.tlog(f"warm: mode={self.mode()} d3d12_detected={self.d3d12_available()}")
-            missing = self.ensure_engine(status)
-            self.tlog("warm: engine ready" if not missing else f"warm: still missing {', '.join(missing)}")
-            if not missing:
-                self._prebuild_jre()
-            return not missing
-        except Exception:                           # noqa: BLE001
-            return False
-
-    def _prebuild_jre(self):
-        """Build the shadow JRE for the Java runtimes already installed, so the first translated launch is instant."""
-        try:
-            for exe in sorted((MC_ROOT / "runtime").glob("*/*/*/bin/javaw.exe"))[:3]:
-                shadow = self._shadow_jre(exe)
-                self.tlog(f"shadow JRE ready: {shadow}")
-        except Exception as exc:                               # noqa: BLE001 - built at launch time instead
-            self.tlog(f"shadow JRE prebuild skipped: {exc}")
-
-    def _engine_now_or_later(self):
-        """Engine files are missing at launch time: copy bundled ones instantly, otherwise fetch in the background
-        (the game starts right away with OpenGL instead of waiting for a download)."""
-        eng = self.engine_dir()
-        for src_dir in self._engine_sources():
-            for name in ENGINE_FILES:
-                src, dst = src_dir / name, eng / name
-                if src.is_file() and src.stat().st_size > 0 and not dst.is_file():
-                    shutil.copyfile(src, dst)
-        if self.engine_missing() and not self.engine_failure() and not getattr(self, "_bg_running", False):
-            self._bg_running = True
-
-            def job():
-                try:
-                    self.ensure_engine()
-                finally:
-                    self._bg_running = False
-            threading.Thread(target=job, daemon=True).start()
-        return self.engine_missing()
-
-    def _write_readme(self):
-        note = self.root / "README.txt"
-        if not note.exists():
-            try:
-                note.write_text("Supersonic Client - OpenGL to Direct3D 12 translation files.\n"
-                                "engine/ = Mesa GLon12 DLLs, jre/ = private Java copy that loads them, cache/ = translated shaders.\n"
-                                "Safe to delete: everything is rebuilt automatically.\n", "utf-8")
-            except OSError:
-                pass
-
-    # -- shadow JRE --------------------------------------------------------------------
-    def _link_file(self, src, dst):
-        try:
-            os.link(src, dst)
-        except OSError:
-            shutil.copy2(src, dst)
-
-    @staticmethod
-    def _jre_broken(dst, home):
-        """Relative paths of the real JRE that do NOT resolve inside the shadow copy (broken junction / missing file).
-        os.path.exists() follows links, so a junction whose target vanished counts as missing. Looks into bin/ too."""
-        bad = [e.name for e in home.iterdir() if e.name != "bin" and not os.path.exists(dst / e.name)]
-        if (home / "bin").is_dir():
-            bad += [f"bin/{e.name}" for e in (home / "bin").iterdir() if not os.path.exists(dst / "bin" / e.name)]
-        for rel in ("lib/jvm.cfg", "lib/modules", "conf", "bin/server/jvm.dll", "bin/client/jvm.dll"):
-            if (home / rel).exists() and not os.path.exists(dst / rel):     # what java.exe needs to even start
-                parts = rel.split("/")
-                top = "/".join(parts[:2]) if parts[0] == "bin" else parts[0]
-                if top not in bad:
-                    bad.append(top)
-        return bad
-
-    def _shadow_jre(self, java_exe):
-        java_exe = Path(java_exe).resolve()
-        home = java_exe.parent.parent
-        if not (home / "lib").is_dir():
-            raise RuntimeError(f"Java folder is incomplete (no lib folder): {home}")
-        if not any(home.glob("lib/jvm.cfg")) and not any(home.glob("lib/*/jvm.cfg")):
-            raise RuntimeError(f"Java runtime is damaged (no jvm.cfg): {home}")
-        if not any(home.glob("bin/*/jvm.dll")) and platform.system() == "Windows":
-            raise RuntimeError(f"Java runtime is damaged (no bin\\server\\jvm.dll): {home}")
-        st = java_exe.stat()
-        key = hashlib.sha1(f"{home}|{st.st_size}|{st.st_mtime_ns}".encode()).hexdigest()[:10]
-        dst = self.root / "jre" / key
-        shadow_exe = dst / "bin" / java_exe.name
-        marker = dst / ".ready"
-        sig = self.engine_signature()
-        if marker.is_file() and shadow_exe.exists() and marker.read_text("utf-8") == sig:
-            if not self._jre_broken(dst, home):
-                return shadow_exe
-            self.tlog(f"shadow JRE {key} has broken links - rebuilding")
-        rmtree_safe(dst)
-        (dst / "bin").mkdir(parents=True)
-        for entry in home.iterdir():                          # lib, conf, legal, release ... are shared by link
-            if entry.name == "bin":
-                continue
-            target = dst / entry.name
-            _dir_link(target, entry) if entry.is_dir() else self._link_file(entry, target)
-        for entry in (home / "bin").iterdir():
-            target = dst / "bin" / entry.name
-            _dir_link(target, entry) if entry.is_dir() else self._link_file(entry, target)
-        for name in ENGINE_FILES:                             # the translation layer sits next to java(w).exe
-            src = self.engine_dir() / name
-            if src.is_file():
-                target = dst / "bin" / name
-                if os.path.lexists(target):
-                    target.unlink()
-                self._link_file(src, target)
-        for name in self._jre_broken(dst, home):              # a junction that does not work: use a real copy instead
-            self.tlog(f"shadow JRE: link '{name}' unusable - copying it")
-            rmtree_safe(dst / name)
-            src = home / name
-            shutil.copytree(src, dst / name) if src.is_dir() else shutil.copy2(src, dst / name)
-        still = self._jre_broken(dst, home)
-        if still:                                             # give up cleanly: the launcher then plays with OpenGL
-            rmtree_safe(dst)
-            raise RuntimeError(f"shadow Java copy is incomplete ({', '.join(still)})")
-        marker.write_text(sig, "utf-8")
-        return shadow_exe
-
-    # -- decision ----------------------------------------------------------------------
-    def describe(self):
-        """Short status for the settings page."""
-        if not self.supported():
-            return "Windows only - not used on this system"
-        if not self.d3d12_available():
-            return "No Direct3D 12 GPU found - OpenGL is used"
-        missing = self.engine_missing()
-        if not missing:
-            return "Direct3D 12 detected - engine ready"
-        fail = self.engine_failure()
-        if fail:
-            return f"Engine download failed ({fail.get('reason', '')[:90]}) - using OpenGL. Press Retry."
-        return "Direct3D 12 detected - engine downloads in the background"
-
-    def plan(self, java_exe, status=None):
-        """Returns {'mode','java','env'} to run Minecraft through D3D12, or None for plain OpenGL (reason in last_note)."""
-        self.last_note = ""
-        mode = self.mode()
-        if not self.supported():
-            self.last_note = "Translation is Windows-only"
-            return None
-        if mode == "OpenGL":
-            self.last_note = "OpenGL selected"
-            return None
-        state = self._state()
-        if mode == "Auto" and state.get("auto_off") and state.get("sig") == self.engine_signature():
-            self.last_note = "D3D12 crashed earlier - Auto switched to OpenGL (choose D3D12 to retry)"
-            return None
-        if not self.d3d12_available():
-            self.last_note = "No Direct3D 12 capable GPU found - using OpenGL"
-            return None
-        java = shutil.which(str(java_exe)) if not Path(str(java_exe)).is_absolute() else str(java_exe)
-        if not java or not Path(java).is_file():
-            self.last_note = "Java executable not found - using OpenGL"
-            return None
-        try:
-            self._prepare_root()
-            missing = self.ensure_engine(status) if not self.engine_missing() else self._engine_now_or_later()
-            if missing:
-                fail = self.engine_failure()
-                self.last_note = (f"Translation engine unavailable ({fail['reason'][:80]}) - using OpenGL" if fail else
-                                  "Translation engine is downloading in the background - OpenGL this time")
-                return None
-            arch = _pe_machine(self.engine_dir() / "opengl32.dll")
-            if arch and arch != _host_arch():
-                self.last_note = f"Engine is {arch} but this PC is {_host_arch()} - using OpenGL"
-                return None
-            if status:
-                status("Preparing D3D12 translation...")
-            shadow = self._shadow_jre(java)
-            self.cache_dir.mkdir(parents=True, exist_ok=True)
-        except Exception as e:                   # noqa: BLE001 - never block the game because of the optional layer
-            self.last_note = f"Translation setup failed ({e}) - using OpenGL"
-            return None
-        env = {
-            "GALLIUM_DRIVER": "d3d12",
-            "MESA_SHADER_CACHE_DIR": str(self.cache_dir),
-            "MESA_GLSL_CACHE_DIR": str(self.cache_dir),
-            "MESA_SHADER_CACHE_MAX_SIZE": "1G",
-        }
-        self.last_note = "Using OpenGL -> D3D12 translation"
-        return {"mode": "D3D12", "java": str(shadow), "env": env}
-
-    def record_launch(self, plan_used, crashed_early):
-        """Called by the UI after a game run. An early crash while translating makes Auto fall back to OpenGL."""
-        if not plan_used or not crashed_early:
-            return False
-        if self.mode() == "Auto":
-            self._save_state({"auto_off": True, "sig": self.engine_signature(), "time": time.time()})
-            return True
-        return False
-
-    def clear(self):
-        """Deletes translated files (shader cache + shadow JRE). Engine DLLs stay. Returns bytes freed."""
-        freed = 0
-        for base in (APP_DIR / ".translation", APP_DIR / "translation"):
-            for sub in ("cache", "jre"):
-                path = base / sub
-                if path.exists():
-                    if sub == "cache":
-                        freed += dir_size(path)
-                    rmtree_safe(path)
-        return freed
-
-
-
-# ----------------------------------------------------------------------------
-# Mod loader versions (exact, newest first) - never guess, never fall back to an old build silently
-# ----------------------------------------------------------------------------
-FABRIC_META = "https://meta.fabricmc.net/v2"
-QUILT_META = "https://meta.quiltmc.org/v3"
-NEOFORGE_MAVEN = "https://maven.neoforged.net/releases/net/neoforged/neoforge/maven-metadata.xml"
-_LOADER_CACHE = {}
-_PRE_RELEASE = re.compile(r"(alpha|beta|rc|pre|snapshot)", re.I)
-
-
-def loader_versions(loader, mc, ttl=600):
-    """All loader versions for a Minecraft version, newest first. Raises on network problems."""
-    key = (loader, mc)
-    hit = _LOADER_CACHE.get(key)
-    if hit and time.time() - hit[0] < ttl:
-        return list(hit[1])
-    versions = []
-    if loader in ("fabric", "quilt"):
-        base = FABRIC_META if loader == "fabric" else QUILT_META
-        r = http_get(f"{base}/versions/loader/{mc}")
-        r.raise_for_status()
-        for entry in r.json():
-            info = entry.get("loader", {})
-            ver = str(info.get("version", ""))
-            if ver:
-                stable = info.get("stable", not _PRE_RELEASE.search(ver))
-                versions.append((ver, bool(stable)))
-    elif loader == "forge":
-        listing = mll.forge.list_forge_versions() if hasattr(mll, "forge") else []
-        versions = [(v.split("-", 1)[1], True) for v in listing if v.startswith(mc + "-")]
-    elif loader == "neoforge":
-        parts = mc_parts(mc) or (1, 21)
-        prefix = f"{parts[1]}.{parts[2] if len(parts) > 2 else 0}."
-        r = http_get(NEOFORGE_MAVEN)
-        r.raise_for_status()
-        for ver in re.findall(r"<version>([^<]+)</version>", r.text):
-            if ver.startswith(prefix):
-                versions.append((ver, not _PRE_RELEASE.search(ver)))
-    # stable builds first, then newest; sorting by the numbers (0.16.9 < 0.20.1 < 0.100.0), not as text
-    versions.sort(key=lambda v: _natural_key(v[0]), reverse=True)
-    stable = [v for v, ok in versions if ok]
-    ordered = stable + [v for v, ok in versions if not ok]        # stable builds first, each group newest first
-    _LOADER_CACHE[key] = (time.time(), ordered)
-    return list(ordered)
-
-
-_MC_LIST = {}
-
-
-def minecraft_versions(snapshots=False, ttl=3600):
-    """Every Minecraft version id from Mojang's manifest, newest first (releases only unless snapshots=True).
-    Raises on network errors; callers fall back to a short built-in list."""
-    hit = _MC_LIST.get(snapshots)
-    if hit and time.time() - hit[0] < ttl:
-        return list(hit[1])
-    data = http_get(VERSION_MANIFEST).json()
-    ids = [v["id"] for v in data["versions"] if snapshots or v["type"] == "release"]
-    _MC_LIST[snapshots] = (time.time(), ids)
-    return list(ids)
-
-
-def latest_loader_version(loader, mc):
-    """Newest stable loader version for this Minecraft version ('' when it cannot be looked up)."""
-    try:
-        versions = loader_versions(loader, mc)
-    except Exception:                        # noqa: BLE001 - offline: the library falls back to its own default
-        return ""
-    stable = [v for v in versions if not _PRE_RELEASE.search(v)]
-    return (stable or versions or [""])[0]
-
-
-def loader_version_from_id(version_id, mc):
-    """'fabric-loader-0.16.9-1.21.4' -> '0.16.9'"""
-    m = re.match(r"^(?:fabric|quilt)-loader-(.+)-" + re.escape(mc) + r"$", version_id or "")
-    return m.group(1) if m else ""
-
-
-
-# ----------------------------------------------------------------------------
-# Fast first install: everything Minecraft needs is downloaded in parallel BEFORE minecraft-launcher-lib runs
-# (the library downloads file by file, one after another - that is what makes the first start so slow)
-# ----------------------------------------------------------------------------
-VERSION_MANIFEST = "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json"
-JAVA_RUNTIMES = "https://launchermeta.mojang.com/v1/products/java-runtime/2ec0cc96c44e5a76b9c8b7c39df7210883d12871/all.json"
-ASSET_URL = "https://resources.download.minecraft.net"
-TIMING_LOG = APP_DIR / "launch-timing.log"
-
-
-def _fetch_plain(url, dest, sha1=None, size=None):
-    """Download one file unless it is already there with the right size. Verified with sha1. No cache duplicate."""
-    dest = Path(dest)
-    try:
-        if dest.is_file() and (size is None or dest.stat().st_size == size):
-            return False
-    except OSError:
-        pass
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    tmp = dest.with_name(f"{dest.name}.{uuid.uuid4().hex[:8]}.part")
-    digest = hashlib.sha1()
-    try:
-        with http_get(url, stream=True, timeout=30) as r:
-            r.raise_for_status()
-            with open(tmp, "wb") as f:
-                for chunk in r.iter_content(1 << 18):
-                    f.write(chunk)
-                    digest.update(chunk)
-        if sha1 and digest.hexdigest() != sha1.lower():
-            raise IOError(f"Hash mismatch for {dest.name}")
-        os.replace(tmp, dest)
-    finally:
-        tmp.unlink(missing_ok=True)
-    return True
-
-
-def _os_name():
-    return {"Windows": "windows", "Darwin": "osx"}.get(platform.system(), "linux")
-
-
-def _rules_allow(rules):
-    """Mojang library rules: last matching rule wins; no rules = allowed. Feature rules never match (launcher has none)."""
-    if not rules:
-        return True
-    allowed = False
-    for rule in rules:
-        if rule.get("features"):
-            continue
-        osr = rule.get("os") or {}
-        if osr.get("name") and osr["name"] != _os_name():
-            continue
-        if osr.get("arch") and osr["arch"] != ("x86" if platform.machine().lower() in ("x86", "i386", "i686") else "x64"):
-            continue
-        allowed = rule.get("action") == "allow"
-    return allowed
-
-
-def _runtime_platform():
-    machine = platform.machine().lower()
-    if platform.system() == "Windows":
-        return "windows-arm64" if machine in ("arm64", "aarch64") else ("windows-x64" if machine in ("amd64", "x86_64") else "windows-x86")
-    if platform.system() == "Darwin":
-        return "mac-os-arm64" if machine in ("arm64", "aarch64") else "mac-os"
-    return "linux" if machine in ("amd64", "x86_64") else "linux-i386"
-
-
-def fast_prefetch(mc, status=lambda s: None, progress=lambda f: None, workers=32, timings=None):
-    """Downloads client jar, libraries, assets and the bundled Java runtime of one Minecraft version in parallel.
-    Writes into the standard minecraft-launcher-lib layout, so the library afterwards only verifies. Never fatal."""
-    t0 = time.time()
-    timings = timings if timings is not None else {}
-    try:
-        manifest = http_get(VERSION_MANIFEST).json()
-        entry = next((v for v in manifest["versions"] if v["id"] == mc), None)
-        if not entry:
-            return False
-        vdir = MC_ROOT / "versions" / mc
-        vjson = vdir / f"{mc}.json"
-        if not vjson.is_file():
-            _fetch_plain(entry["url"], vjson, entry.get("sha1"))
-        data = json.loads(vjson.read_text("utf-8"))
-        jobs = []                                          # (url, dest, sha1, size)
-        client = data.get("downloads", {}).get("client")
-        if client:
-            jobs.append((client["url"], vdir / f"{mc}.jar", client.get("sha1"), client.get("size")))
-        for lib in data.get("libraries", []):
-            art = (lib.get("downloads") or {}).get("artifact")
-            if art and art.get("url") and _rules_allow(lib.get("rules")):
-                jobs.append((art["url"], MC_ROOT / "libraries" / art["path"], art.get("sha1"), art.get("size")))
-        index = data.get("assetIndex")
-        if index:
-            idx_path = MC_ROOT / "assets" / "indexes" / f"{index['id']}.json"
-            _fetch_plain(index["url"], idx_path, index.get("sha1"), index.get("size"))
-            objects = json.loads(idx_path.read_text("utf-8")).get("objects", {})
-            for obj in objects.values():
-                h = obj["hash"]
-                jobs.append((f"{ASSET_URL}/{h[:2]}/{h}", MC_ROOT / "assets" / "objects" / h[:2] / h, h, obj.get("size")))
-        runtime = data.get("javaVersion", {}).get("component")
-        if runtime:
-            try:
-                jobs += _runtime_jobs(runtime)
-            except Exception:                              # noqa: BLE001 - the library still installs it
-                pass
-        timings["plan"] = round(time.time() - t0, 2)
-        todo = [j for j in jobs if not (j[1].is_file() and (j[3] is None or j[1].stat().st_size == j[3]))]
-        if not todo:
-            return True
-        total, done, lock = len(todo), [0], threading.Lock()
-
-        def one(job):
-            _fetch_plain(*job)
-            with lock:
-                done[0] += 1
-                if done[0] % 25 == 0 or done[0] == total:
-                    status(f"Downloading game files {done[0]}/{total}")
-                    progress(done[0] / total)
-
-        t1 = time.time()
-        with ThreadPoolExecutor(workers) as ex:
-            for fut in as_completed([ex.submit(one, j) for j in todo]):
-                fut.result()
-        timings["download"] = round(time.time() - t1, 2)
-        timings["files"] = total
-        return True
-    except Exception:                                      # noqa: BLE001 - fall back to the library's own installer
-        return False
-
-
-def _runtime_jobs(component):
-    """Download jobs for Mojang's bundled Java runtime (same folder layout minecraft-launcher-lib uses)."""
-    plat = _runtime_platform()
-    allj = http_get(JAVA_RUNTIMES).json()
-    manifest_url = allj[plat][component][0]["manifest"]["url"]
-    base = MC_ROOT / "runtime" / component / plat / component
-    jobs = []
-    for rel, info in http_get(manifest_url).json()["files"].items():
-        if info.get("type") == "file":
-            raw = info["downloads"]["raw"]
-            jobs.append((raw["url"], base / rel, raw.get("sha1"), raw.get("size")))
-    return jobs
-
-
-def log_timing(inst_name, timings):
-    try:
-        APP_DIR.mkdir(parents=True, exist_ok=True)
-        with open(TIMING_LOG, "a", encoding="utf-8") as f:
-            f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {inst_name}: {json.dumps(timings)}\n")
-        lines = TIMING_LOG.read_text("utf-8").splitlines()[-200:]
-        TIMING_LOG.write_text("\n".join(lines) + "\n", "utf-8")
-    except OSError:
-        pass
-
-
-class Launcher:
-    def __init__(self, cfg):
-        self.cfg = cfg
-        self.lock = threading.Lock()
-        self.translation = Translation(cfg)
-        self.on_instance_changed = None                        # UI sets this to persist loader changes
-
-    # -- fast launch path: a version that was installed once is not re-verified / re-downloaded --
-    @staticmethod
-    def _key(inst):
-        return f"{inst.mc}|{inst.loader}|{inst.loader_version}"
-
-    @staticmethod
-    def _ready():
-        try:
-            return json.loads(READY_FILE.read_text("utf-8"))
-        except Exception:
-            return {}
-
-    def is_ready(self, inst):
-        vid = self._ready().get(self._key(inst))
-        if not vid:
-            return None
-        ok = (MC_ROOT / "versions" / vid / f"{vid}.json").exists() and \
-             (MC_ROOT / "versions" / inst.mc / f"{inst.mc}.jar").exists()
-        return vid if ok else None
-
-    def invalidate(self, inst):
-        ready = self._ready()
-        if ready.pop(self._key(inst), None):
-            READY_FILE.write_text(json.dumps(ready), "utf-8")
-
-    def prepare(self, inst, status=lambda s: None, progress=lambda f: None):
-        """Install Minecraft + loader once. Later calls return instantly. Safe to call from several threads."""
-        with self.lock:
-            vid = self.is_ready(inst)
-            if vid:
-                return vid
-            MC_ROOT.mkdir(parents=True, exist_ok=True)
-            timings, t0 = {}, time.time()
-            cb = make_cb(status, progress)
-            status(f"Downloading Minecraft {inst.mc}...")
-            fast_prefetch(inst.mc, status, progress, workers=max(16, int(self.cfg.get("max_connections", 16)) * 2), timings=timings)
-            t1 = time.time()
-            if inst.loader == "vanilla":
-                status(f"Checking Minecraft {inst.mc}...")
-                mll.install.install_minecraft_version(inst.mc, str(MC_ROOT), callback=cb)
-                vid = inst.mc
-            else:                                  # the loader installers install (verify) Minecraft themselves
-                status(f"Preparing {inst.loader.title()}...")
-                vid = self.install_loader(inst, cb)
-            timings["library"] = round(time.time() - t1, 2)
-            timings["total"] = round(time.time() - t0, 2)
-            ready = self._ready()
-            ready[self._key(inst)] = vid
-            READY_FILE.write_text(json.dumps(ready), "utf-8")
-            log_timing(inst.name, timings)
-            return vid
-
-    def java_major(self, version_id):
-        try:
-            data = json.loads((MC_ROOT / "versions" / version_id / f"{version_id}.json").read_text("utf-8"))
-            if "javaVersion" in data:
-                return int(data["javaVersion"]["majorVersion"])
-            if "inheritsFrom" in data:
-                return self.java_major(data["inheritsFrom"])
-        except Exception:
-            pass
-        return 17
-
-    def jvm_args(self, java):
-        ram = int(self.cfg.get("ram_mb", 8192))
-        mode = self.cfg.get("perf_mode", "")
-        args = [f"-Xmx{ram}M", f"-Xms{min(ram, 2048)}M", "-Dfile.encoding=UTF-8",
-                "-Djava.net.preferIPv4Stack=true", "-XX:+DisableExplicitGC", "-XX:-UsePerfData",
-                "-Xshare:auto"]
-        if mode.startswith("Low"):
-            return args
-        if java >= 21:
-            args.append("-XX:+UseZGC")
-            if java < 24:                       # generational ZGC flag only exists on Java 21-23
-                args.append("-XX:+ZGenerational")
-        else:
-            args += G1_FLAGS                    # ZGenerational would crash Java 17 (Minecraft 1.18-1.20.4)
-        # NOTE: no -XX:+AlwaysPreTouch - it touches the whole heap at start and adds seconds to every launch.
-        if platform.system() == "Darwin":
-            args.append("-XstartOnFirstThread")
-        return args
-
-    def _pick(self, prefix, mc, lver):
-        installed = [v["id"] for v in mll.utils.get_installed_versions(str(MC_ROOT))]
-        if lver and f"{prefix}-{lver}-{mc}" in installed:
-            return f"{prefix}-{lver}-{mc}"
-        matches = sorted((i for i in installed if i.startswith(prefix) and i.endswith(f"-{mc}")), key=_natural_key)
-        if not matches:
-            raise RuntimeError(f"{prefix} install for {mc} not found")
-        return matches[-1]
-
-    def loader_in_use(self, inst):
-        """Loader version this instance runs with: the chosen one, else the installed one, else ''."""
-        return inst.loader_version or loader_version_from_id(self.is_ready(inst) or "", inst.mc)
-
-    @staticmethod
-    def _mods_signature(inst):
-        parts = []
-        for p in sorted(inst.mods_dir.glob("*.jar")) if inst.mods_dir.exists() else []:
-            st = p.stat()
-            parts.append(f"{p.name}:{st.st_size}:{st.st_mtime_ns}")
-        return hashlib.sha1("|".join(parts).encode()).hexdigest()[:16]
-
-    def align_loader(self, inst):
-        """Mods say 'fabricloader >=0.20.1' but 0.16.1 is installed -> crash. Pick a loader version that satisfies
-        every installed mod and switch the instance to it. Returns the new version or None when nothing changed."""
-        if inst.loader not in ("fabric", "quilt") or not inst.mods_dir.exists():
-            return None
-        ready = self._ready()
-        stamp = f"loader-ok|{self._key(inst)}|{self._mods_signature(inst)}"
-        seen = ready.get(stamp)
-        if seen is True or (seen and time.time() - float(seen) < 3600):
-            return None                                       # this exact mods folder was checked already
-        preds = []
-        for jar in inst.mods_dir.glob("*.jar"):
-            meta = read_jar_meta(jar)
-            pred = meta["deps"].get("fabricloader") if meta else None
-            if pred:
-                preds.append(pred)
-        current = self.loader_in_use(inst)
-        ok = lambda v: all(mc_matches(p, v) for p in preds)    # noqa: E731
-        if not preds or (current and ok(current)):
-            ready[stamp] = True
-            READY_FILE.write_text(json.dumps(ready), "utf-8")
-            return None
-        if not current:
-            return None                                       # not installed yet: the newest loader gets installed
-        try:
-            pick = next((v for v in loader_versions(inst.loader, inst.mc) if ok(v)), None)
-        except Exception:                                     # noqa: BLE001 - offline
-            pick = None
-        if not pick or pick == current:
-            ready[stamp] = time.time()                        # do not ask the network again at every launch
-            READY_FILE.write_text(json.dumps(ready), "utf-8")
-            return None
-        self.invalidate(inst)
-        inst.loader_version = pick
-        return pick
-
-    def install_loader(self, inst, cb):
-        root, mc, loader = str(MC_ROOT), inst.mc, inst.loader
-        # always an EXACT version: the chosen one, otherwise the newest stable (the library's own default can be old)
-        lver = inst.loader_version or (latest_loader_version(loader, mc) if loader in ("fabric", "quilt", "neoforge") else "") or None
-        if loader == "vanilla":
-            return mc
-        if loader == "fabric":
-            mll.fabric.install_fabric(mc, root, loader_version=lver, callback=cb)
-            return self._pick("fabric-loader", mc, lver)
-        if loader == "quilt":
-            mll.quilt.install_quilt(mc, root, loader_version=lver, callback=cb)
-            return self._pick("quilt-loader", mc, lver)
-        if loader == "forge":
-            fv = f"{mc}-{lver}" if lver else mll.forge.find_forge_version(mc)
-            if not fv:
-                raise RuntimeError(f"No Forge build found for {mc}")
-            mll.forge.install_forge_version(fv, root, callback=cb)
-            return mll.forge.forge_to_installed_version(fv)
-        if loader == "neoforge":
-            if not hasattr(mll, "mod_loader"):
-                raise RuntimeError("NeoForge needs: pip install -U minecraft-launcher-lib")
-            ml = mll.mod_loader.get_mod_loader("neoforge")
-            ml.install(mc, root, loader_version=lver, callback=cb)
-            return ml.get_installed_version(mc, lver)
-        raise RuntimeError(f"Unknown loader: {loader}")
-
-    def launch(self, inst, status, progress, server=None):
-        inst.dir.mkdir(parents=True, exist_ok=True)
-        picked = self.align_loader(inst)                       # mods need a newer loader? switch BEFORE starting
-        if picked:
-            status(f"Switching Fabric Loader to {picked} (required by your mods)...")
-            if self.on_instance_changed:
-                self.on_instance_changed(inst)
-        try:                                                   # supported versions get the Supersonic D3D12 mod
-            if D3D12Mod(self.cfg).ensure(inst, status) == "installed":
-                status("Supersonic D3D12 mod installed")
-        except Exception as exc:                               # noqa: BLE001 - never block the game for this
-            self.translation.tlog(f"D3D12 mod: {exc}")
-        version_id = self.prepare(inst, status, progress)      # instant when already installed
-        options = {
-            "username": self.cfg.get("username"), "uuid": self.cfg.offline_uuid(), "token": "",
-            "jvmArguments": self.jvm_args(self.java_major(version_id)),
-            "launcherName": "Supersonic Client", "launcherVersion": "2.7.0",
-            "gameDirectory": str(inst.dir),
-        }
-        if server:
-            host, _, port = server.partition(":")
-            options["server"] = host
-            if port:
-                options["port"] = port
-        cmd = mll.command.get_minecraft_command(version_id, str(MC_ROOT), options)
-        plan = self.translation.plan(cmd[0], status)          # None = plain OpenGL
-        env = None
-        if plan:
-            cmd[0] = plan["java"]
-            env = dict(os.environ, **plan["env"])
-        shader_session = None
-        try:                                                   # compiled-shader profiles: restore before, store after
-            sc = self.shader_cache(plan)
-            shader_session = sc.begin(inst, plan["mode"] if plan else "OpenGL")
-            env = dict(env or os.environ, **sc.env())
-        except Exception as exc:                               # noqa: BLE001 - optional layer, never blocks the game
-            self.translation.tlog(f"shader cache skipped: {exc}")
-        status("Starting game...")
-        log = open(inst.dir / "launcher_output.log", "wb")
-        proc = subprocess.Popen(cmd, cwd=str(inst.dir), stdout=log, stderr=subprocess.STDOUT,
-                                creationflags=NO_WINDOW, env=env)
-        proc.shader_session = shader_session
-        proc.translation = plan["mode"] if plan else None     # read by the UI (crash fallback, log line)
-        proc.translation_note = self.translation.last_note
-        if plan:
-            self.watch_translated(proc, inst.dir / "launcher_output.log")
-        return proc
-
-    def shader_cache(self, plan=None):
-        """Compiled-shader profile store. Pool = the folder the Mesa driver compiles into."""
-        tr = self.translation
-        sig = tr.engine_signature() if plan else "native"
-        return SC.ShaderCache(tr.cache_dir, tr.root / "profiles", self.cfg.get("shader_cache_gb", 4), gpu=sig)
-
-    def finish_shaders(self, proc, inst):
-        """After the game exited: keep what it compiled under the profile of the final shader settings."""
-        sess = getattr(proc, "shader_session", None)
-        if not sess:
-            return 0
-        try:
-            return self.shader_cache(True if proc.translation else None).finish(sess, inst)
-        except Exception as exc:                               # noqa: BLE001
-            self.translation.tlog(f"shader cache store failed: {exc}")
-            return 0
-
-    def watch_translated(self, proc, log_path, quiet_seconds=180):
-        """D3D12 can hang the GPU driver: the game then never shows a window and the PC may freeze.
-        When a translated game writes nothing for `quiet_seconds`, it is killed and Auto switches to OpenGL."""
-        def job():
-            last_size, last_change = -1, time.time()
-            while proc.poll() is None:
-                time.sleep(5)
-                try:
-                    size = Path(log_path).stat().st_size
-                except OSError:
-                    size = last_size
-                if size != last_size:
-                    last_size, last_change = size, time.time()
-                    continue
-                if time.time() - last_change > quiet_seconds:
-                    self.translation.tlog(f"game silent for {quiet_seconds}s with D3D12 - killed, Auto falls back to OpenGL")
-                    try:
-                        proc.kill()
-                    except OSError:
-                        pass
-                    self.translation.record_launch(True, True)
-                    with open(log_path, "ab") as f:
-                        f.write(b"\n[Supersonic] Killed: no output for "
-                                + str(quiet_seconds).encode() + b" s with D3D12 translation.\n")
-                    return
-        threading.Thread(target=job, daemon=True).start()
-
-
-# ----------------------------------------------------------------------------
-# Agent: rule-based diagnostics (real checks, no LLM)
-# ----------------------------------------------------------------------------
-CRASH_HINTS = [
-    ("OutOfMemoryError", "Out of memory - raise the RAM allocation in Settings > Performance."),
-    ("UnsupportedClassVersionError", "Wrong Java version for this Minecraft / mod version."),
-    ("ModResolutionException", "A mod is missing a dependency or targets another Minecraft version."),
-    ("Incompatible mod set", "Incompatible mods detected - check the mods listed in the log."),
-    ("Mixin apply failed", "Two mods conflict (Mixin error) - remove the most recently added mod."),
-]
-
-
-class Agent:
-    def __init__(self, cfg):
-        self.cfg = cfg
-        self.last_fixed = []
-
-    def respond(self, message):
-        m = message.lower()
-        ram = total_ram_gb()
-        if any(k in m for k in ("scan", "fix", "error", "crash", "problem", "bug")):
-            return "Running a full scan on your current instance...", "scan"
-        if any(k in m for k in ("fps", "lag", "optim", "slow", "perform", "boost")):
-            return "I'll install the essential performance addons for your current instance.", "essentials"
-        if "ram" in m or "memory" in m:
-            rec = int(min(8192, (ram * 1024) // 2 // 1024 * 1024)) if ram else 4096
-            return f"You have {ram:.1f} GB total. Recommended allocation: {rec} MB.", None
-        if "modpack" in m:
-            return "Open the Modpacks tab, pick one and press Install. I can recommend one if you tell me the style you like.", None
-        return "I can scan for crashes, fix broken mods, optimize FPS and tune RAM. Try: 'scan', 'boost fps' or 'how much ram'.", None
-
-    MIXIN_PATTERNS = (r"Mixin apply for mod ([\w.\-]+) failed", r"mixin config ([\w.\-]+?)\.mixins\.json",
-                      r"([\w.\-]+?)\.mixins\.json:[\w.$]+ from mod ([\w.\-]+)", r"from mod ([\w.\-]+)")
-    IGNORED_MODS = {"fabricloader", "minecraft", "java", "mixinextras", "fabric-api-base", "mixin"}
-
-    def mixin_culprits(self, text):
-        """Names (mod ids / mixin config prefixes) mentioned by Mixin failures in a log."""
-        found = []
-        for pattern in self.MIXIN_PATTERNS:
-            for m in re.finditer(pattern, text, re.I):
-                for name in m.groups():
-                    if name and name.lower() not in self.IGNORED_MODS and name not in found:
-                        found.append(name)
-        return found
-
-    def fix_mixin(self, inst, text):
-        """Disables the installed mod(s) whose Mixins failed. Returns the moved jar names."""
-        names = {n.lower() for n in self.mixin_culprits(text)}
-        moved = []
-        if not names or not inst.mods_dir.exists():
-            return moved
-        for jar in sorted(inst.mods_dir.glob("*.jar")):
-            if is_d3d12_jar(jar.name):
-                continue                                      # never switched off
-            try:
-                with zipfile.ZipFile(jar) as z:
-                    members = {n.lower() for n in z.namelist()}
-                    mod_id = ""
-                    if "fabric.mod.json" in members:
-                        mod_id = str(json.loads(z.read("fabric.mod.json").decode("utf-8-sig"), strict=False).get("id", ""))
-            except Exception:
-                continue
-            if mod_id.lower() in names or any(f"{n}.mixins.json" in members for n in names):
-                if mod_id == "fabric-api":                       # never rip out the core library
-                    continue
-                self._quarantine(jar, inst)
-                moved.append(jar.name)
-        return moved
-
-    @staticmethod
-    def read_logs(inst, limit=200_000):
-        """Newest crash report + latest.log + launcher output, tail-limited, as one string."""
-        parts = []
-        reports = sorted((inst.dir / "crash-reports").glob("*.txt"), key=lambda p: p.stat().st_mtime) \
-            if (inst.dir / "crash-reports").exists() else []
-        for path in (reports[-1:] + [inst.dir / "logs" / "latest.log", inst.dir / "launcher_output.log"]):
-            try:
-                if path.exists():
-                    parts.append(path.read_text("utf-8", "ignore")[-limit:])
-            except OSError:
-                continue
-        return "\n".join(parts)
-
-    def diagnose(self, text):
-        culprits = self.mixin_culprits(text)
-        if culprits:
-            return (f"Mixin error caused by mod '{culprits[0]}' - it does not match this Minecraft version. "
-                    "Scan & Fix disables it.")
-        for needle, hint in CRASH_HINTS:
-            if needle in text:
-                return hint
-        m = re.search(r"Caused by: (.+)", text)
-        return f"Cause found in log: {m.group(1)[:140]}" if m else None
-
-    def scan(self, inst):
-        results = []
-        if shutil.which("java") or (MC_ROOT / "runtime").exists():
-            results.append(("ok", "Java runtime available"))
-        else:
-            results.append(("warn", "No Java yet - it will be downloaded on first launch"))
-
-        seen = {}
-        for jar in sorted(inst.mods_dir.glob("*.jar")):
-            if is_d3d12_jar(jar.name):
-                continue
-            bad, mod_id = False, None
-            try:
-                with zipfile.ZipFile(jar) as z:
-                    bad = z.testzip() is not None
-                    if not bad and "fabric.mod.json" in z.namelist():
-                        mod_id = json.loads(z.read("fabric.mod.json").decode("utf-8", "ignore"),
-                                            strict=False).get("id")
-            except Exception:
-                bad = True
-            if bad:
-                self._quarantine(jar, inst)
-                results.append(("fix", f"Quarantined corrupt mod: {jar.name}"))
-            elif mod_id in seen:
-                older = min(seen[mod_id], jar, key=lambda p: p.stat().st_mtime)
-                self._quarantine(older, inst)
-                results.append(("fix", f"Disabled duplicate mod '{mod_id}': {older.name}"))
-                if older == seen[mod_id]:
-                    seen[mod_id] = jar
-            elif mod_id:
-                seen[mod_id] = jar
-
-        ram = total_ram_gb()
-        alloc = int(self.cfg.get("ram_mb", 8192))
-        if ram and alloc > ram * 1024 * 0.75:
-            new = int(ram * 1024 * 0.5) // 1024 * 1024
-            self.cfg.set("ram_mb", max(new, 2048))
-            results.append(("fix", f"RAM allocation {alloc} MB was too high for {ram:.0f} GB - set to {max(new, 2048)} MB"))
-        else:
-            results.append(("ok", f"RAM allocation OK ({alloc} MB)"))
-
-        text = self.read_logs(inst)
-        moved = self.fix_mixin(inst, text)
-        for name in moved:
-            results.append(("fix", f"Disabled '{name}' - its Mixin failed on Minecraft {inst.mc}"))
-        self.last_fixed = moved
-        hint = None if moved else (self.diagnose(text) if text else None)
-        results.append(("warn", hint) if hint else ("ok", "No crash signatures found in latest logs"))
-        return results
-
-    @staticmethod
-    def _quarantine(jar, inst):
-        dest = inst.dir / "mods_disabled"
-        dest.mkdir(exist_ok=True)
-        shutil.move(str(jar), str(dest / jar.name))
+    # --
