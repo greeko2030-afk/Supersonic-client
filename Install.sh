@@ -2,7 +2,7 @@
 # Supersonic Client installer (CachyOS / Arch Linux)
 set -euo pipefail
 
-REPO="sabikmahmud772-max/Supersonic-client"
+REPO="greeko2030-afk/Supersonic-client"
 APP="supersonic-client"
 APPIMAGE_URL="https://github.com/${REPO}/releases/download/linux-latest/${APP}-linux.AppImage"
 ICON_URL="https://raw.githubusercontent.com/${REPO}/main/1000084689.png"
