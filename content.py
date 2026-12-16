@@ -246,6 +246,24 @@ class ContentManager:
         items.sort(key=lambda i: (not i.enabled, (i.title or i.name).lower()) if kind != "world" else -i.modified)
         return items
 
+    def scan(self, inst, kind, world=None):
+        """What is really in the folders (enabled + disabled), without the slow health check. Used to tell whether
+        an online result is already installed, whoever put it there."""
+        items = []
+        for disabled in (False, True):
+            base = self.folder(inst, kind, world, disabled)
+            if not base.is_dir():
+                continue
+            for p in base.iterdir():
+                if p.name.startswith(".") or (kind == "world" and not (p / "level.dat").exists()):
+                    continue
+                if kind == "mod" and be.is_d3d12_jar(p.name):
+                    continue
+                item = self._make_item(kind, p, not disabled)
+                if item:
+                    items.append(item)
+        return items
+
     def _make_item(self, kind, p, enabled):
         try:
             st = p.stat()

@@ -18,7 +18,10 @@ from PIL import Image, ImageDraw
 import ai_agent as AI
 import backend as B
 import content as C
+import installed as I
 import intro
+import library as L
+import updater as U
 
 try:
     import logo_data                         # embedded Supersonic logo + icon (works inside the .exe too)
@@ -936,17 +939,43 @@ class DashboardPage(Page):
                                 text="Load more mods" if more else "That's all of them")
 
     def refresh_mod_tiles(self):
+        """Installed state of every tile comes from the files in the mods folder, not only from the install log."""
         inst = self.app.inst
-        for item, st in self.mod_tiles:
-            state = inst.addon_state(item["title"])
-            st.configure(text={"on": "✓ Installed", "off": "⏸ Disabled"}.get(state, "Click to install"),
-                         text_color=GREEN if state == "on" else AMBER if state == "off" else MUTED)
+
+        def work():
+            try:
+                scan = self.app.content.scan(inst, "mod")
+            except Exception:                                      # noqa: BLE001
+                scan = []
+
+            def apply():
+                for item, st in self.mod_tiles:
+                    state = inst.addon_state(item["title"])
+                    found = I.find_installed(scan, item)
+                    if found:
+                        state = "on" if found.enabled else "off"
+                    try:
+                        st.configure(text={"on": "✓ Installed", "off": "⏸ Disabled"}.get(state, "Click to install"),
+                                     text_color=GREEN if state == "on" else AMBER if state == "off" else MUTED)
+                    except Exception:                              # noqa: BLE001 - tile was rebuilt meanwhile
+                        pass
+            self.app.ui(apply)
+        self.app.bg(work)
 
     def pick_mod(self, item):
-        if self.app.inst.addon_state(item["title"]) is None:
-            self.app.install_item(item)
-        else:
-            self.app.toast(f"{item['title']} is installed - switch it off or remove it on the Addons page.", AMBER)
+        inst = self.app.inst
+
+        def work():
+            try:
+                found = I.find_installed(self.app.content.scan(inst, "mod"), item)
+            except Exception:                                      # noqa: BLE001
+                found = None
+            if found or inst.addon_state(item["title"]) is not None:
+                self.app.ui(self.app.toast, f"{item['title']} is installed - switch it off or remove it here.", AMBER)
+                self.app.ui(self.app.open_manager, "mod")
+            else:
+                self.app.ui(self.app.install_item, item)
+        self.app.bg(work)
 
     def build_packs(self, parent):
         box = card(parent)
@@ -1875,9 +1904,9 @@ class SettingsPage(Page):
         "Minecraft": ["MINECRAFT SETTINGS"],
         "Launcher": ["LAUNCHER SETTINGS"],
         "SS Agent": ["SS AGENT (AI)"],
-        "Updates": ["LAUNCHER SETTINGS", "SUPERSONIC MODS"],
+        "Updates": ["LAUNCHER SETTINGS", "APP UPDATES & STORAGE", "SUPERSONIC MODS"],
         "Privacy": ["LAUNCHER SETTINGS"],
-        "Advanced": ["DOWNLOAD SETTINGS", "CLOUD & SYNC", "TRANSLATION", "SUPERSONIC MODS"]}
+        "Advanced": ["DOWNLOAD SETTINGS", "CLOUD & SYNC", "TRANSLATION", "APP UPDATES & STORAGE", "SUPERSONIC MODS"]}
 
     def __init__(self, parent, app):
         super().__init__(parent, app)
@@ -1982,6 +2011,15 @@ class SettingsPage(Page):
                  [str(n) for n in AI.TOKEN_CHOICES], dict(show=str, conv=int, after=self.ai_changed)),
                 ("Send Logs to AI", "Attach crash logs (user name removed) when you ask about errors.", "switch",
                  "ai_send_logs", None, {})]),
+            ("APP UPDATES & STORAGE", [
+                ("Auto Update", "Install a new Supersonic Client release from GitHub automatically (Linux: AppImage, .deb or .rpm).",
+                 "switch", "auto_update", None, {}),
+                ("Check for Update", "Look for a new release now.", "button", "Check Now",
+                 lambda: self.app.check_for_update(manual=True), {}),
+                ("Shared Mod Library", "Mods are stored once in a shared library; instances use file links instead of copies.",
+                 "switch", "shared_library", None, {}),
+                ("Saved Disk Space", "How much space the file links save right now.", "button", "Show",
+                 lambda: self.app.show_library_savings(), {})]),
             ("SUPERSONIC MODS", [
                 ("Auto Install Mods", "Install mods from the Supersonic mods repo for supported versions.", "switch",
                  "auto_custom_mods", None, {}),
@@ -2775,13 +2813,22 @@ class ContentWindow(Dialog):
             self.app.images.load(item["icon"] or item["thumb"], (44, 44), ic)
         t = ctk.CTkFrame(r, fg_color="transparent")
         t.pack(side="left", fill="x", expand=True)
+        found = I.find_installed(self.items, item) if item["ptype"] == self.kind else None
         label(t, item["title"][:48], 13, "bold", anchor="w").pack(anchor="w")
         src = "Modrinth" if item["source"] == "modrinth" else "CurseForge"
-        label(t, f"{src} - by {item['author']} - ⬇ {B.fmt_num(item['downloads'])}", 11, color=MUTED, anchor="w").pack(anchor="w")
+        label(t, f"{src} - by {item['author']} - ⬇ {B.fmt_num(item['downloads'])}" + ("  -  ✓ Installed" if found else ""),
+              11, color=GREEN if found else MUTED, anchor="w").pack(anchor="w")
         button(r, "Versions…", lambda it=item: VersionPicker(self.app, self.inst, it, lambda v, it=it: self.install(it, v)),
                primary=False, width=100, height=30, font=F(12, "bold")).pack(side="right", padx=(0, 10))
-        button(r, "Install", lambda it=item: self.install(it, None), width=90, height=30,
-               font=F(12, "bold")).pack(side="right", padx=6)
+        if found:
+            button(r, "Remove", lambda f=found: self.delete(f), primary=False, width=90, height=30,
+                   font=F(12, "bold")).pack(side="right", padx=6)
+            sw = ctk.CTkSwitch(r, text="", width=44, command=lambda f=found: self.toggle(f), progress_color=GREEN)
+            sw.pack(side="right", padx=6)
+            sw.select() if found.enabled else sw.deselect()
+        else:
+            button(r, "Install", lambda it=item: self.install(it, None), width=90, height=30,
+                   font=F(12, "bold")).pack(side="right", padx=6)
 
     # -- actions ------------------------------------------------------------------
     def run(self, text, job, done=None):
@@ -2841,6 +2888,7 @@ class ContentWindow(Dialog):
                 if kind == "modpack":
                     self.app.install_pack(None, local_file=path)
             self.app.refresh_addon_views()
+            self.app.share_files(inst)
             if bad:
                 messagebox.showwarning("Import", "\n".join(f"{Path(p).name}: {m}" for p, _, m, _ in bad))
             if ok:
@@ -3091,6 +3139,8 @@ class App(ctk.CTk):
         self.bg(self.load_addon_icons)
         self.warm_instance()
         self.after(300, self.sync_custom_mods)           # check the mods repo for new / updated mods
+        self.after(2500, self.share_files)               # link duplicate mods / packs to the shared library
+        self.after(5000, self.check_for_update)          # newer GitHub release? (Linux)
         self.after(900, self.warm_translation)           # fill the translation folder (engine DLLs, shadow JRE)
 
     def warm_translation(self):
@@ -3353,11 +3403,28 @@ class App(ctk.CTk):
         self.toast(f"Installing {item['title']}...")
 
         def work():
+            if item["ptype"] in ("mod", "resourcepack", "shader"):
+                try:
+                    have = I.find_installed(self.content.scan(inst, item["ptype"]), item)
+                except Exception:                                  # noqa: BLE001
+                    have = None
+                if have and version is None:                       # never install the same thing twice
+                    self.ui(self.toast, f"{item['title']} is already installed - use its switch or Remove", AMBER)
+                    self.ui(self.refresh_addon_views)
+                    if on_done:
+                        self.ui(on_done)
+                    return
+                if have:                                           # an exact build was picked: it replaces the old file
+                    try:
+                        B.rmtree_safe(Path(have.path))
+                    except OSError:
+                        pass
             try:
                 info = self.content.install(inst, item, version, world)
                 if info:
                     inst.addons[item["title"]] = info
                     self.mgr.save()
+                    self._share_now(inst)
                     self.log(f"Installed {item['title']} ({item['source']})")
                     self.ui(self.toast, f"✓ {item['title']} installed", GREEN)
                 else:
@@ -3371,6 +3438,70 @@ class App(ctk.CTk):
             self.ui(self.refresh_addon_views)
             if on_done:
                 self.ui(on_done)
+        self.bg(work)
+
+    # -- shared library ----------------------------------------------------------
+    def _share_now(self, inst):
+        if self.cfg.get("shared_library"):
+            try:
+                L.share_instance(inst)
+            except Exception:                                      # noqa: BLE001 - storage tuning never blocks an install
+                pass
+
+    def share_files(self, inst=None):
+        """Replace duplicate mods / resource packs / shader packs by links to ONE shared copy (background)."""
+        if not self.cfg.get("shared_library"):
+            return
+
+        def work():
+            try:
+                saved = L.share_instance(inst) if inst else L.share_all(list(self.mgr.items))
+            except Exception as exc:                               # noqa: BLE001
+                self.log(f"Shared library: {exc}")
+                return
+            if saved:
+                self.log(f"Shared library: {L.fmt_size(saved)} saved by file links")
+        self.bg(work)
+
+    def show_library_savings(self):
+        self.bg(lambda: self.ui(self.toast, f"Shared library: file links save {L.fmt_size(L.savings())} of disk space", GREEN))
+
+    # -- auto update (Linux: AppImage / deb / rpm from GitHub releases) -----------
+    def check_for_update(self, manual=False):
+        kind = U.install_kind()
+        if kind is None:
+            if manual:
+                self.toast("Auto update works on Linux only", AMBER)
+            return
+        if getattr(self, "updating", False) or not (manual or self.cfg.get("auto_update")):
+            return
+        self.updating = True
+        if manual:
+            self.toast("Checking for updates...")
+
+        def work():
+            try:
+                info = U.check(VERSION, kind, B.http_get, repo=self.cfg.get("update_repo") or U.UPDATE_REPO)
+                if not info:
+                    if manual:
+                        self.ui(self.toast, f"Supersonic Client v{VERSION} is up to date", GREEN)
+                    return
+                if not info["asset"]:
+                    self.log(f"Update v{info['version']} is out but has no {kind} file")
+                    if manual:
+                        self.ui(self.toast, f"v{info['version']} is out, but it has no {kind} file for this install", AMBER)
+                    return
+                self.ui(self.toast, f"Updating to v{info['version']}...", CYAN)
+                path = U.download(info, B.CACHE_DIR / "updates", B.http_get)
+                msg = U.apply(kind, path)
+                self.log(f"Update v{info['version']}: {msg}")
+                self.ui(self.toast, f"✓ v{info['version']}: {msg}", GREEN)
+            except Exception as exc:                               # noqa: BLE001
+                self.log(f"Update failed: {exc}")
+                if manual:
+                    self.ui(self.toast, f"Update failed: {exc}", RED)
+            finally:
+                self.updating = False
         self.bg(work)
 
     def toggle_addon(self, name):

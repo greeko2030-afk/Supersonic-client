@@ -66,6 +66,7 @@ DEFAULTS = {
     "renderer": "Vulkan (Zink)" if sys.platform.startswith("linux") else "OpenGL", "vulkan_mod_repo": "sabikmahmud772-max/supersonic-vulkan-mod",
     # Vulkan profile: "Auto (safe)" skips renderer-replacing mods (Sodium/Iris...), "Off (load all)" skips nothing
     "vulkan_skip_mods": "Auto (safe)", "vulkan_gl_translation": False, "zink_capture_spirv": False,
+    "auto_update": True, "update_repo": "", "shared_library": True,
     "keep_launcher_open": True, "check_updates": True, "download_updates": True,
     "beta_updates": False, "analytics": False, "crash_reports": True, "download_limit": "Unlimited",
     "max_connections": 16, "verify_downloads": True, "delete_temp": "Always", "cloud_sync": True,
@@ -356,9 +357,25 @@ class Instance:
         """(enabled path, disabled path) of an installed addon, or (None, None). Disabled = <folder>_disabled."""
         info = self.addons.get(name)
         if not info or not info.get("filename"):
-            return None, None
+            return self._detect_addon_files(name)       # not installed by the launcher: look at the real files
         on = self.dir / info.get("dir", "mods") / info["filename"]
         return on, on.parent.parent / (on.parent.name + "_disabled") / on.name
+
+    def _detect_addon_files(self, name):
+        """A mod that is in the folder but was never recorded (modpack, copied by hand, other title)."""
+        try:
+            from installed import base_name, norm
+            want = norm(name)
+            for folder in ("mods", "mods_disabled"):
+                d = self.dir / folder
+                if not d.is_dir():
+                    continue
+                for p in d.iterdir():
+                    if p.suffix.lower() == ".jar" and want and want in (norm(p.stem), base_name(p.name)):
+                        return self.dir / "mods" / p.name, self.dir / "mods_disabled" / p.name
+        except Exception:                                  # noqa: BLE001 - detection never breaks the UI
+            pass
+        return None, None
 
     def addon_state(self, name):
         """'on' (file in its folder), 'off' (moved to <folder>_disabled) or None (not installed)."""
