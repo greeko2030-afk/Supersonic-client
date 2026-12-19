@@ -59,7 +59,7 @@ CONTENT_DIRS = {"mod": "mods", "resourcepack": "resourcepacks", "shader": "shade
 NO_WINDOW = 0x08000000 if platform.system() == "Windows" else 0
 
 DEFAULTS = {
-    "username": "Raffiee_playssMC", "ram_mb": 8192, "perf_mode": "Ultra (Recommended)",
+    "username": "", "username_confirmed": False, "process_priority": "High", "ram_mb": 8192, "perf_mode": "Ultra (Recommended)",
     "language": "English", "theme": "Dark (Default)", "start_with_windows": False,
     "minimize_to_tray": True, "confirm_exit": True, "preload_assets": True, "smart_memory": True,
     "optimize_launcher": True, "java_version": "Auto (Recommended)", "auto_java": True, "native_libs": True,
@@ -1435,6 +1435,24 @@ class ZinkProfile:
             "__GL_SHADER_DISK_CACHE_SKIP_CLEANUP": "1",
             **({"ZINK_DEBUG": "spirv"} if self.cfg.get("zink_capture_spirv") else {}),   # opt-in: keep Zink's SPIR-V
         }
+
+
+def priority_launch(cmd, creationflags, level):
+    """High game priority (the default). Windows: HIGH_PRIORITY_CLASS. Linux: best-effort I/O class 0 and nice -5 -
+    `nice` only prints a warning and still starts the game when the system does not allow it. Returns the command
+    and creation flags to start the game with."""
+    if str(level or "High").lower().startswith("normal"):
+        return list(cmd), creationflags
+    if sys.platform.startswith("win"):
+        return list(cmd), creationflags | getattr(subprocess, "HIGH_PRIORITY_CLASS", 0)
+    if sys.platform.startswith("linux"):
+        prefix = []
+        if shutil.which("ionice"):
+            prefix += ["ionice", "-c2", "-n0"]
+        if shutil.which("nice"):
+            prefix += ["nice", "-n", "-5"]
+        return prefix + list(cmd), creationflags
+    return list(cmd), creationflags
 
 
 ZINK_SPIRV_MAX_BYTES = 1024 ** 3
@@ -3294,9 +3312,10 @@ class Launcher:
         log = open(inst.dir / "launcher_output.log", "wb")
         log.write(("[Supersonic] java: " + str(cmd[0]) + "\n").encode("utf-8", "replace"))
         log.flush()
+        run_cmd, run_flags = priority_launch(cmd, NO_WINDOW, self.cfg.get("process_priority"))
         try:
-            proc = subprocess.Popen(cmd, cwd=str(inst.dir), stdout=log, stderr=subprocess.STDOUT,
-                                    creationflags=NO_WINDOW, env=self._child_env(env))
+            proc = subprocess.Popen(run_cmd, cwd=str(inst.dir), stdout=log, stderr=subprocess.STDOUT,
+                                    creationflags=run_flags, env=self._child_env(env))
         except FileNotFoundError as exc:
             raise RuntimeError(f"Could not start the game: {exc} (java: {cmd[0]}, folder: {inst.dir})") from exc
         proc.shader_session = shader_session
@@ -3322,6 +3341,29 @@ class Launcher:
         except Exception as exc:                               # noqa: BLE001
             self.translation.tlog(f"shader cache store failed: {exc}")
             return 0
+
+    def report_priority(self, proc, notify):
+        """Say whether the High priority really applied (Linux only allows it with a permission)."""
+        if str(self.cfg.get("process_priority") or "High").lower().startswith("normal"):
+            return
+
+        def job():
+            time.sleep(2.0)
+            if proc.poll() is not None:
+                return
+            if sys.platform.startswith("linux"):
+                try:
+                    if os.getpriority(os.PRIO_PROCESS, proc.pid) < 0:
+                        notify("Game priority: High")
+                    else:
+                        notify("Game priority: High was requested but Linux kept normal. One-time fix: "
+                               "echo \"$USER - nice -10\" | sudo tee /etc/security/limits.d/90-supersonic.conf, "
+                               "then log out and in")
+                except OSError:
+                    pass
+            else:
+                notify("Game priority: High")
+        threading.Thread(target=job, daemon=True).start()
 
     def finish_zink_capture(self, inst):
         """After a Zink game: move the SPIR-V Zink wrote into our cache (only when the capture setting is on)."""

@@ -22,6 +22,7 @@ import installed as I
 import intro
 import library as L
 import updater as U
+import username_gate as G
 
 try:
     import logo_data                         # embedded Supersonic logo + icon (works inside the .exe too)
@@ -1952,6 +1953,8 @@ class SettingsPage(Page):
             ("PERFORMANCE SETTINGS", [
                 ("Performance Mode", "Optimize launcher performance.", "menu", "perf_mode",
                  ["Ultra (Recommended)", "Balanced", "Low"], {}),
+                ("Game Priority", "High (default): the game gets CPU and disk time before background apps. Windows: works out of the box. Linux: needs a one-time permission, shown in the log.", "menu", "process_priority",
+                 ["High", "Normal"], {}),
                 ("RAM Allocation (Default)", "Set default RAM for new instances.", "menu", "ram_mb",
                  ["2048 MB", "4096 MB", "6144 MB", "8192 MB", "12288 MB", "16384 MB"], ram),
                 ("Preload Assets", "Preload game assets in background.", "switch", "preload_assets", None, {}),
@@ -2998,11 +3001,11 @@ class App(ctk.CTk):
         self.log("Supersonic Client started")
         playing = False
         try:                                             # intro video + "Optimizing your PC" overlay (if downloaded)
-            playing = intro.start_intro(self, self.run_startup_jobs)
+            playing = intro.start_intro(self, lambda: self.ensure_username(self.run_startup_jobs))
         except Exception as e:                           # noqa: BLE001 - the intro must never stop the app from opening
             self.log(f"Intro skipped: {e}")
         if not playing:
-            self.run_startup_jobs()
+            self.ensure_username(self.run_startup_jobs)
 
     # -- threading helpers --
     def ui(self, fn, *args):
@@ -3078,11 +3081,30 @@ class App(ctk.CTk):
         self.acc_name.configure(text=name)
         self.images.load(f"https://mc-heads.net/avatar/{name}/64", (44, 44), self.avatar, radius=22)
 
+    def ensure_username(self, done):
+        """First start (or no valid name yet): the animated username screen, then `done`."""
+        if not G.needs_username(self.cfg.data):
+            done()
+            return
+
+        def chosen(name):
+            self.cfg.set("username", name)
+            self.cfg.set("username_confirmed", True)
+            self.update_account()
+        high = str(self.cfg.get("process_priority") or "High").lower().startswith("high")
+        G.UsernameGate(self, chosen, done, font=F, priority_text="⚡ Game priority: High" if high else "",
+                       colors={"bg": BG, "card": CARD, "card2": CARD2, "border": BORDER, "blue": BLUE,
+                               "blue_h": BLUE_H, "cyan": CYAN, "green": GREEN, "red": RED})
+
     def edit_username(self):
         def save(d):
-            if d["name"]:
-                self.cfg.set("username", d["name"])
-                self.update_account()
+            ok, name, msg = G.validate_username(d["name"])
+            if not ok:
+                self.toast(msg, AMBER)
+                return
+            self.cfg.set("username", name)
+            self.cfg.set("username_confirmed", True)
+            self.update_account()
         FormDialog(self, "Account", [("name", "Minecraft username (offline mode)", "entry", self.cfg.get("username"))], save)
 
     def show(self, name):
@@ -3233,6 +3255,9 @@ class App(ctk.CTk):
     def launch_game(self, server=None, auto_fixed=False):
         if self.running:
             return
+        if G.needs_username(self.cfg.data):                    # a custom player name is required to play
+            self.ensure_username(lambda: None)
+            return
         dash = self.pages["Dashboard"]
         inst = self.inst
         self.running = True
@@ -3256,6 +3281,7 @@ class App(ctk.CTk):
                 self.mgr.save()
                 self.ui(dash.set_status, "Game is running!", GREEN)
                 self.log(f"Launched {inst.name} ({inst.mc})")
+                self.launcher.report_priority(proc, self.log)
                 self.launcher.watch_renderer(
                     proc, inst.dir / "launcher_output.log", self.cfg.get("renderer"),
                     lambda msg, ok: (self.log(msg), None if ok else self.ui(self.toast, msg, AMBER)))
