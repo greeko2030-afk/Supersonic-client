@@ -3331,6 +3331,23 @@ class Launcher:
         sig = tr.engine_signature() if plan else "native"
         return SC.ShaderCache(tr.cache_dir, tr.root / "profiles", self.cfg.get("shader_cache_gb", 4), gpu=sig)
 
+    def translate_instance_cached(self, inst, log=lambda s: None):
+        """Mods + shader packs of an instance -> <instance>/d3d12/. Everything is stored in the shader cache, so a jar,
+        a shader or a shader setting that was translated before is never translated again."""
+        import d3d12_translate as T
+        try:
+            cache = self.shader_cache(True)
+        except Exception:                                      # noqa: BLE001 - engine info not available (e.g. Linux)
+            tr = self.translation
+            cache = SC.ShaderCache(tr.cache_dir, tr.root / "profiles", self.cfg.get("shader_cache_gb", 4))
+        report = T.translate_instance(inst.dir, log=log, cache=cache)
+        try:                                                   # the store never grows without limit
+            limit = int(float(self.cfg.get("shader_cache_gb", 4) or 4) * (1 << 30))
+            prune_translated_cache(cache.root.parent / "objects", max_bytes=limit, max_age_days=90, pattern="*")
+        except Exception:                                      # noqa: BLE001
+            pass
+        return report
+
     def finish_shaders(self, proc, inst):
         """After the game exited: keep what it compiled under the profile of the final shader settings."""
         sess = getattr(proc, "shader_session", None)

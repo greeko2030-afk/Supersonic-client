@@ -2001,6 +2001,8 @@ class SettingsPage(Page):
                  self.open_translation, {}),
                 ("Translation Engine", "Download / repair the D3D12 engine files (Retry after a failed download).", "button",
                  "Download", self.download_engine, {}),
+                ("Translate Now (cached)", "Translate this instance's mods and shader packs for D3D12 now. Anything translated before comes from the cache, so only new or changed files take time.", "button", "Translate",
+                 lambda: self.app.pretranslate(manual=True), {}),
                 ("Translated Cache", "Delete translated shader files (rebuilt automatically).", "button", "Clear",
                  self.clear_translation, {}),
                 ("Shader Cache Limit", "Compiled shaders are saved per shader pack + settings (GB).", "menu",
@@ -3161,6 +3163,7 @@ class App(ctk.CTk):
         self.bg(self.load_addon_icons)
         self.warm_instance()
         self.after(300, self.sync_custom_mods)           # check the mods repo for new / updated mods
+        self.after(7000, self.pretranslate)              # D3D12: translate what is new, the rest comes from the cache
         self.after(2500, self.share_files)               # link duplicate mods / packs to the shared library
         self.after(5000, self.check_for_update)          # newer GitHub release? (Linux)
         self.after(900, self.warm_translation)           # fill the translation folder (engine DLLs, shadow JRE)
@@ -3255,6 +3258,7 @@ class App(ctk.CTk):
     def launch_game(self, server=None, auto_fixed=False):
         if self.running:
             return
+        self.pretranslate()                                    # no-op unless D3D12 translation is in use
         if G.needs_username(self.cfg.data):                    # a custom player name is required to play
             self.ensure_username(lambda: None)
             return
@@ -3464,6 +3468,42 @@ class App(ctk.CTk):
             self.ui(self.refresh_addon_views)
             if on_done:
                 self.ui(on_done)
+        self.bg(work)
+
+    # -- D3D12 translation cache ---------------------------------------------------
+    def pretranslate(self, manual=False):
+        """Translate the instance's mods / shader packs for D3D12 into <instance>/d3d12 - through the cache, so only
+        what is new or changed is translated; everything else is taken from the cache (background)."""
+        inst = self.inst
+        tr = self.launcher.translation
+        if not manual:
+            try:
+                wanted = (tr.supported() and tr.mode() != "OpenGL" and inst.mods_dir.is_dir()
+                          and any(inst.mods_dir.glob(B.D3D12_PREFIX + "*.jar")))
+            except Exception:                                      # noqa: BLE001
+                wanted = False
+            if not wanted:
+                return
+        if getattr(self, "pretranslating", False):
+            return
+        self.pretranslating = True
+        if manual:
+            self.toast("Translating (the cache is used wherever possible)...")
+
+        def work():
+            try:
+                rep = self.launcher.translate_instance_cached(inst)
+                c = rep.get("cache", {})
+                msg = f"D3D12 translation: {c.get('hits', 0)} from cache, {c.get('misses', 0)} newly translated"
+                self.log(msg)
+                if manual:
+                    self.ui(self.toast, "✓ " + msg, GREEN)
+            except Exception as exc:                               # noqa: BLE001
+                self.log(f"D3D12 translation failed: {exc}")
+                if manual:
+                    self.ui(self.toast, f"Translation failed: {exc}", RED)
+            finally:
+                self.pretranslating = False
         self.bg(work)
 
     # -- shared library ----------------------------------------------------------

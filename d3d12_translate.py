@@ -9,10 +9,15 @@ Translates the OpenGL side of mods, shader packs and resource packs into a SEPAR
 * Shader packs / resource packs: GLSL (.fsh/.vsh/.gsh/.glsl) is converted to HLSL (.hlsl)
   with a best-effort source translator. Constructs that need manual review are listed in the report.
 
-Usage:  python d3d12_translate.py <instance_dir> [--shim supersonic.d3d12.gl]
+Usage:  python d3d12_translate.py <instance_dir> [--shim supersonic.d3d12.gl] [--cache <folder>]
+
+With --cache (the launcher always passes its shader cache) everything translated is kept and re-used: an unchanged
+mod / shader / shader setting is never translated twice.
 """
+import hashlib
 import io
 import json
+import os
 import re
 import shutil
 import struct
@@ -21,6 +26,9 @@ import sys
 import zipfile
 from pathlib import Path
 
+# Bump when the translation rules change: cache entries of an older version are then never used again.
+TRANSLATOR_VERSION = "2"
+
 GL_PACKAGE = "org/lwjgl/opengl/"
 DEFAULT_SHIM = "supersonic/d3d12/gl/"
 SKIP_MODS = ("d3d12",)  # the custom D3D12 renderer mod itself is never translated
@@ -28,6 +36,125 @@ SIGNATURE_EXT = (".sf", ".rsa", ".dsa", ".ec")
 
 # Total byte size (tag included) of each fixed-size constant pool entry.
 POOL_SIZES = {3: 5, 4: 5, 5: 9, 6: 9, 7: 3, 8: 3, 9: 5, 10: 5, 11: 5, 12: 5, 15: 4, 16: 3, 17: 5, 18: 5, 19: 3, 20: 3}
+
+
+# ------------------------------------------------------------------ translation cache
+# Everything translated is kept in a content-addressed store, so a jar / shader is translated ONCE:
+#   key = hash of the exact input + the settings it was translated with + TRANSLATOR_VERSION.
+# Same input -> the stored result is used (no translation). A changed mod, shader or shader setting is a different
+# key -> only that part is translated again. The store only needs get(ext, *parts) / put(data, ext, *parts);
+# shader_cache.ShaderCache has that interface, DiskStore is the standalone version.
+
+class DiskStore:
+    def __init__(self, root):
+        self.root = Path(root)
+
+    def _path(self, ext, parts):
+        h = hashlib.sha256("\x1f".join(str(p) for p in parts).encode()).hexdigest()[:40]
+        return self.root / ext / h[:2] / f"{h}.{ext}"
+
+    def put(self, data, ext, *parts):
+        path = self._path(ext, parts)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(path.name + f".{os.getpid()}.part")
+        tmp.write_bytes(data if isinstance(data, bytes) else str(data).encode("utf-8"))
+        os.replace(tmp, path)
+        return path
+
+    def get(self, ext, *parts):
+        path = self._path(ext, parts)
+        if path.is_file():
+            os.utime(path)                                  # recently used
+            return path
+        return None
+
+
+def _sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def _place(cached, dst):
+    """Make dst the stored file (hard link: no second copy on disk). Returns False when it already is."""
+    dst = Path(dst)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        if dst.exists() and os.path.samefile(cached, dst):
+            return False
+    except OSError:
+        pass
+    tmp = dst.with_name(dst.name + ".tmp")
+    try:
+        tmp.unlink(missing_ok=True)
+        try:
+            os.link(cached, tmp)
+        except OSError:
+            shutil.copyfile(cached, tmp)
+        os.replace(tmp, dst)
+    finally:
+        tmp.unlink(missing_ok=True)
+    return True
+
+
+def _write_if_changed(path, data):
+    path = Path(path)
+    try:
+        if path.is_file() and path.stat().st_size == len(data) and path.read_bytes() == data:
+            return False
+    except OSError:
+        pass
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(data)
+    return True
+
+
+def _load_json(path, default):
+    try:
+        return json.loads(Path(path).read_text("utf-8"))
+    except (OSError, ValueError):
+        return default
+
+
+def _count(stats, key, n=1):
+    if stats is not None:
+        stats[key] = stats.get(key, 0) + n
+
+
+# ------------------------------------------------------------------ shader pack settings
+_DEFINE = re.compile(r"^([ \t]*)(//[ \t]*)?#define[ \t]+([A-Za-z_]\w*)([ \t]+[^\n/]*?)?([ \t]*//[^\n]*)?[ \t]*$")
+
+
+def parse_options(text):
+    """shaderpacks/<pack>.txt (KEY=value lines) -> dict."""
+    out = {}
+    for line in (text or "").replace("\r\n", "\n").split("\n"):
+        line = line.strip()
+        if line and not line.startswith("#") and "=" in line:
+            k, _, v = line.partition("=")
+            out[k.strip()] = v.strip()
+    return out
+
+
+def apply_options(src, options):
+    """Apply the player's pack settings to the pack's own '#define KEY value' lines BEFORE translating, so the cached
+    result matches the chosen settings: KEY=true enables '//#define KEY', false disables it, a value replaces it."""
+    if not src or not options:
+        return src
+    lines = []
+    for line in src.split("\n"):
+        m = _DEFINE.match(line)
+        value = options.get(m.group(3)) if m else None
+        if value is None:
+            lines.append(line)
+            continue
+        indent, name = m.group(1), m.group(3)
+        old, comment = m.group(4) or "", m.group(5) or ""
+        if value.lower() == "false":
+            lines.append(f"{indent}//#define {name}{old}{comment}")
+        elif value.lower() == "true":
+            lines.append(f"{indent}#define {name}{old}{comment}")
+        else:
+            lines.append(f"{indent}#define {name} {value}{comment}")
+    return "\n".join(lines)
 
 
 # ------------------------------------------------------------------ mods (Java bytecode)
@@ -114,25 +241,65 @@ def translate_jar_bytes(raw, shim=DEFAULT_SHIM, depth=0):
     return buf.getvalue(), changed, refs
 
 
-def translate_mods(mods_dir, out_dir, shim=DEFAULT_SHIM, log=print):
+def translate_mods(mods_dir, out_dir, shim=DEFAULT_SHIM, log=print, cache=None, stats=None):
+    """Translate every jar of mods_dir into out_dir. With a cache a jar is translated once: an unchanged jar costs
+    nothing (not even reading it), a jar seen before (other instance, re-installed) is taken from the store."""
     mods_dir, out_dir = Path(mods_dir), Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    result = []
+    stamp_file = out_dir / ".stamps.json"
+    old = _load_json(stamp_file, {}) if cache is not None else {}
+    stamps, result = {}, []
     for jar in sorted(mods_dir.glob("*.jar")):
+        out = out_dir / jar.name
+        st = jar.stat()
+        stamp = [st.st_size, st.st_mtime_ns, shim, TRANSLATOR_VERSION]
+        prev = old.get(jar.name)
+        if prev and prev.get("stamp") == stamp and out.exists():       # nothing changed since last time
+            stamps[jar.name] = prev
+            result.append(prev["entry"])
+            _count(stats, "hits")
+            log(f"mod {jar.name}: from cache")
+            continue
         entry = {"file": jar.name, "status": "", "classes": 0, "refs": 0}
         if any(p in jar.name.lower() for p in SKIP_MODS):
-            shutil.copy2(jar, out_dir / jar.name)
+            if not (out.exists() and out.stat().st_size == st.st_size):
+                shutil.copy2(jar, out)
             entry["status"] = "renderer mod, copied unchanged"
         else:
             try:
-                data, classes, refs = translate_jar_bytes(jar.read_bytes(), shim)
-                (out_dir / jar.name).write_bytes(data)
-                entry.update(status="translated" if refs else "no OpenGL use, copied", classes=classes, refs=refs)
+                raw = jar.read_bytes()
+                parts = (_sha(raw), shim, TRANSLATOR_VERSION)
+                cached = cache.get("jar", "jar", *parts) if cache is not None else None
+                meta_path = cache.get("json", "jarmeta", *parts) if cache is not None else None
+                if cached and meta_path:                               # translated before: no work at all
+                    meta = json.loads(Path(meta_path).read_text("utf-8"))
+                    _place(cached, out)
+                    entry.update(status=meta["status"], classes=meta["classes"], refs=meta["refs"])
+                    _count(stats, "hits")
+                    log(f"mod {jar.name}: from cache ({entry['refs']} refs)")
+                else:
+                    data, classes, refs = translate_jar_bytes(raw, shim)
+                    status = "translated" if refs else "no OpenGL use, copied"
+                    entry.update(status=status, classes=classes, refs=refs)
+                    if cache is not None:
+                        path = cache.put(data, "jar", "jar", *parts)
+                        cache.put(json.dumps({"status": status, "classes": classes, "refs": refs}).encode(),
+                                  "json", "jarmeta", *parts)
+                        _place(path, out)
+                    else:
+                        out.write_bytes(data)
+                    _count(stats, "misses")
+                    log(f"mod {jar.name}: {status} ({refs} refs)")
             except Exception as exc:  # a broken jar must not stop the others
-                shutil.copy2(jar, out_dir / jar.name)
+                shutil.copy2(jar, out)
                 entry["status"] = f"copied unchanged ({exc})"
-        log(f"mod {jar.name}: {entry['status']} ({entry['refs']} refs)")
+                log(f"mod {jar.name}: {entry['status']}")
+        stamps[jar.name] = {"stamp": stamp, "entry": entry}
         result.append(entry)
+    if cache is not None:
+        for gone in set(old) - set(stamps):                           # mod removed: drop ITS translated file only
+            (out_dir / gone).unlink(missing_ok=True)                  # (the shim jar the player put here stays)
+        _write_if_changed(stamp_file, json.dumps(stamps).encode("utf-8"))
     return result
 
 
@@ -318,9 +485,34 @@ def _stage_of(path):
            "fragment" if low.endswith(".fsh") else "include"
 
 
-def translate_pack(src, dst, log=print):
-    """Translate one shader pack or resource pack (zip or folder). Returns a report dict."""
+def _pack_fingerprint(src, options_text):
+    """Changes when the pack changes or the player changes its settings. Stat only - no file is read."""
+    h = hashlib.sha256(f"{TRANSLATOR_VERSION}|{options_text or ''}|".encode())
+    if src.is_file():
+        st = src.stat()
+        h.update(f"file:{st.st_size}:{st.st_mtime_ns}".encode())
+    else:
+        for p in sorted(src.rglob("*")):
+            if p.is_file():
+                st = p.stat()
+                h.update(f"{p.relative_to(src).as_posix()}:{st.st_size}:{st.st_mtime_ns}\n".encode())
+    return h.hexdigest()
+
+
+def translate_pack(src, dst, log=print, cache=None, stats=None, options_text=""):
+    """Translate one shader pack or resource pack (zip or folder). Returns a report dict.
+    With a cache: an unchanged pack with unchanged settings is skipped completely, and inside a changed pack only the
+    shaders whose text changed (a new setting changes the text) are translated again."""
     src, dst = Path(src), Path(dst)
+    options = parse_options(options_text)
+    stamp_file = dst / ".pack-stamp.json"
+    fingerprint = _pack_fingerprint(src, options_text) if cache is not None else None
+    if cache is not None and stamp_file.is_file():
+        saved = _load_json(stamp_file, {})
+        if saved.get("fingerprint") == fingerprint and "report" in saved:
+            _count(stats, "hits", saved["report"].get("shaders", 0))
+            log(f"pack {src.name}: from cache ({saved['report'].get('shaders', 0)} shaders)")
+            return saved["report"]
     files = {}
     if src.is_file():
         with zipfile.ZipFile(src) as z:
@@ -335,8 +527,21 @@ def translate_pack(src, dst, log=print):
     for rel, data in files.items():
         out_rel = rel
         if rel.lower().endswith(GLSL_EXT):
-            text = data.decode("utf-8", "replace")
-            hlsl, warns = glsl_to_hlsl(text, _stage_of(rel))
+            text = apply_options(data.decode("utf-8", "replace"), options)
+            stage = _stage_of(rel)
+            parts = (_sha(text.encode("utf-8")), stage, TRANSLATOR_VERSION)
+            hlsl_path = cache.get("hlsl", "hlsl", *parts) if cache is not None else None
+            warn_path = cache.get("json", "hlslwarn", *parts) if cache is not None else None
+            if hlsl_path and warn_path:
+                hlsl = Path(hlsl_path).read_text("utf-8")
+                warns = json.loads(Path(warn_path).read_text("utf-8"))
+                _count(stats, "hits")
+            else:
+                hlsl, warns = glsl_to_hlsl(text, stage)
+                if cache is not None:
+                    cache.put(hlsl.encode("utf-8"), "hlsl", "hlsl", *parts)
+                    cache.put(json.dumps(warns).encode(), "json", "hlslwarn", *parts)
+                _count(stats, "misses")
             data = hlsl.encode("utf-8")
             out_rel = str(Path(rel).with_suffix(".hlsl").as_posix())
             report["shaders"] += 1
@@ -345,9 +550,15 @@ def translate_pack(src, dst, log=print):
         else:
             report["copied"] += 1
         target = dst / out_rel
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(data)
+        if cache is None:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(data)
+        else:
+            _write_if_changed(target, data)
     log(f"pack {src.name}: {report['shaders']} shaders translated, {len(report['warnings'])} need review")
+    if cache is not None:
+        dst.mkdir(parents=True, exist_ok=True)
+        stamp_file.write_text(json.dumps({"fingerprint": fingerprint, "report": report}), "utf-8")
     return report
 
 
@@ -365,25 +576,35 @@ def dxc_check(hlsl_file, stage="fragment"):
 
 # ------------------------------------------------------------------ whole instance
 
-def translate_instance(inst_dir, shim=DEFAULT_SHIM, log=print):
-    """Translate mods, shaderpacks and resourcepacks of an instance into <inst>/d3d12/."""
+def translate_instance(inst_dir, shim=DEFAULT_SHIM, log=print, cache=None):
+    """Translate mods, shaderpacks and resourcepacks of an instance into <inst>/d3d12/. Pass a cache (see above) and
+    nothing is ever translated twice; report["cache"] says how many items came from it."""
     inst = Path(inst_dir)
     out = inst / "d3d12"
+    stats = {"hits": 0, "misses": 0}
     report = {"mods": [], "shaderpacks": [], "resourcepacks": []}
     if (inst / "mods").is_dir():
-        report["mods"] = translate_mods(inst / "mods", out / "mods", shim, log)
+        report["mods"] = translate_mods(inst / "mods", out / "mods", shim, log, cache, stats)
     for kind in ("shaderpacks", "resourcepacks"):
         folder = inst / kind
         if not folder.is_dir():
             continue
         for item in sorted(folder.iterdir()):
-            if item.name.endswith((".txt", ".json")) or item.name.startswith("."):
+            if item.name.endswith((".txt", ".json", ".bak", ".tmp", ".part")) or item.name.startswith("."):
                 continue
+            options_text = ""
+            if kind == "shaderpacks":                       # Iris / OptiFine keep a pack's settings next to it
+                try:
+                    options_text = (folder / f"{item.name}.txt").read_text("utf-8", "replace")
+                except OSError:
+                    options_text = ""
             try:
-                report[kind].append(translate_pack(item, out / kind / (item.stem if item.is_file() else item.name), log))
+                report[kind].append(translate_pack(item, out / kind / (item.stem if item.is_file() else item.name),
+                                                   log, cache, stats, options_text))
             except Exception as exc:
                 log(f"{kind} {item.name}: skipped ({exc})")
                 report[kind].append({"pack": item.name, "error": str(exc)})
+    report["cache"] = stats
     (out / "report.json").parent.mkdir(parents=True, exist_ok=True)
     (out / "report.json").write_text(json.dumps(report, indent=2), "utf-8")
     return report
@@ -396,4 +617,9 @@ if __name__ == "__main__":
     shim_arg = DEFAULT_SHIM
     if "--shim" in sys.argv:
         shim_arg = sys.argv[sys.argv.index("--shim") + 1].replace(".", "/").rstrip("/") + "/"
-    translate_instance(sys.argv[1], shim_arg)
+    cache_arg = None
+    if "--cache" in sys.argv:
+        cache_arg = DiskStore(sys.argv[sys.argv.index("--cache") + 1])
+    rep = translate_instance(sys.argv[1], shim_arg, cache=cache_arg)
+    if cache_arg:
+        print(f"cache: {rep['cache']['hits']} from cache, {rep['cache']['misses']} translated")
