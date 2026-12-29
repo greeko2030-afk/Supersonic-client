@@ -66,7 +66,7 @@ DEFAULTS = {
     "renderer": "Vulkan (Zink)" if sys.platform.startswith("linux") else "OpenGL", "vulkan_mod_repo": "sabikmahmud772-max/supersonic-vulkan-mod",
     # Vulkan profile: "Auto (safe)" skips renderer-replacing mods (Sodium/Iris...), "Off (load all)" skips nothing
     "vulkan_skip_mods": "Auto (safe)", "vulkan_gl_translation": False, "zink_capture_spirv": False,
-    "auto_update": True, "update_repo": "", "shared_library": True,
+    "auto_update": True, "window_fx": True, "update_repo": "", "shared_library": True,
     "keep_launcher_open": True, "check_updates": True, "download_updates": True,
     "beta_updates": False, "analytics": False, "crash_reports": True, "download_limit": "Unlimited",
     "max_connections": 16, "verify_downloads": True, "delete_temp": "Always", "cloud_sync": True,
@@ -2129,6 +2129,42 @@ TRANSLATION_STATE = APP_DIR / "translation.json"
 ENGINE_REQUIRED = ("opengl32.dll", "libgallium_wgl.dll")        # without these Mesa cannot start
 ENGINE_FILES = ENGINE_REQUIRED + ("dxil.dll", "libglapi.dll", "libEGL.dll", "libGLESv1_CM.dll", "libGLESv2.dll")
 TRANSLATION_MODES = ("Auto", "OpenGL", "D3D12")
+
+
+def vulkan_supported():
+    """Is there a Vulkan loader on this PC?"""
+    try:
+        import ctypes
+        import ctypes.util
+        if sys.platform.startswith("win"):
+            ctypes.WinDLL("vulkan-1.dll")
+            return True
+        return bool(ctypes.util.find_library("vulkan"))
+    except OSError:
+        return False
+
+
+def graphics_options(windows, vulkan):
+    if windows:
+        return ["Auto", "OpenGL", "Direct3D 12"] + (["Vulkan"] if vulkan else [])
+    return ["OpenGL"] + (["Vulkan (Zink)", "Vulkan (VulkanMod)"] if vulkan else [])
+
+
+def graphics_current(renderer, translation, windows):
+    renderer = str(renderer or "OpenGL")
+    if renderer.startswith("Vulkan"):
+        return "Vulkan" if windows else renderer
+    if not windows:
+        return "OpenGL"
+    return {"D3D12": "Direct3D 12", "OpenGL": "OpenGL"}.get(translation, "Auto")
+
+
+def graphics_apply(choice):
+    """Menu choice -> (renderer, translation_mode)."""
+    if choice.startswith("Vulkan"):
+        return ("Vulkan (VulkanMod)" if choice == "Vulkan" else choice), "OpenGL"
+    return "OpenGL", {"Direct3D 12": "D3D12", "OpenGL": "OpenGL"}.get(choice, "Auto")
+
 TRANSLATION_FOLDERS = ("Hidden Folder (Default)", "Visible Folder")
 FILE_ATTRIBUTE_HIDDEN = 0x2
 ENGINE_RETRY_SECONDS = 6 * 3600        # after a failed engine download do not hit the network again for this long
@@ -2531,11 +2567,13 @@ class Translation:
         Returns the list of still missing required files."""
         eng = self.engine_dir()
         eng.mkdir(parents=True, exist_ok=True)
-        for src_dir in self._engine_sources():
-            for name in ENGINE_FILES:
+        for name in ENGINE_FILES:
+            for src_dir in self._engine_sources():
                 src, dst = src_dir / name, eng / name
-                if src.is_file() and src.stat().st_size > 0 and not (dst.is_file() and dst.stat().st_size == src.stat().st_size):
-                    shutil.copyfile(src, dst)
+                if src.is_file() and src.stat().st_size > 0:            # first source that has the file wins
+                    if not (dst.is_file() and dst.stat().st_size == src.stat().st_size):
+                        shutil.copyfile(src, dst)
+                    break
         if not self.engine_missing():
             return []
         if not force and self.engine_failure():
@@ -3267,7 +3305,7 @@ class Launcher:
             if self.on_instance_changed:
                 self.on_instance_changed(inst)
         try:                                                   # supported versions get the Supersonic D3D12 mod
-            if D3D12Mod(self.cfg).ensure(inst, status) == "installed":
+            if False and D3D12Mod(self.cfg).ensure(inst, status) == "installed":
                 status("Supersonic D3D12 mod installed")
         except Exception as exc:                               # noqa: BLE001 - never block the game for this
             self.translation.tlog(f"D3D12 mod: {exc}")

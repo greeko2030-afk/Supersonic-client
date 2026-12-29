@@ -9,7 +9,8 @@ import sys
 from pathlib import Path
 
 UPDATE_REPO = "greeko2030-afk/Realphysics"
-SUFFIX = {"appimage": ".appimage", "deb": ".deb", "rpm": ".rpm"}
+WINDOWS_REPO = "greeko2030-afk/Tickodium"
+SUFFIX = {"exe": ".exe", "appimage": ".appimage", "deb": ".deb", "rpm": ".rpm"}
 ARCH_WORDS = {"x86_64": ("x86_64", "amd64", "x64"), "amd64": ("x86_64", "amd64", "x64"),
               "aarch64": ("aarch64", "arm64"), "arm64": ("aarch64", "arm64")}
 
@@ -34,8 +35,14 @@ def _owned(cmd, path):
         return False
 
 
+def default_repo(kind):
+    return WINDOWS_REPO if kind == "exe" else UPDATE_REPO
+
+
 def install_kind():
     """'appimage' | 'deb' | 'rpm' | None (not Linux). Decided by how THIS copy was installed."""
+    if sys.platform.startswith("win"):
+        return "exe" if getattr(sys, "frozen", False) else None
     if not sys.platform.startswith("linux"):
         return None
     if os.environ.get("APPIMAGE"):
@@ -57,6 +64,8 @@ def pick_asset(assets, kind, machine=None):
     machine = (machine or platform.machine()).lower()
     words = ARCH_WORDS.get(machine, (machine,))
     cands = [a for a in assets or [] if a["name"].lower().endswith(suffix) and "source" not in a["name"].lower()]
+    if kind == "exe":                                        # the installer, not the portable exe
+        cands.sort(key=lambda a: not re.search(r"setup|install", a["name"], re.I))
     for a in cands:
         if any(w in a["name"].lower() for w in words):
             return a
@@ -109,6 +118,10 @@ def install_command(kind, path):
 def apply(kind, path):
     """Install the downloaded file. Returns a message for the player; raises on failure."""
     path = Path(path)
+    if kind == "exe":
+        silent = ["/SILENT", "/CLOSEAPPLICATIONS"] if re.search(r"setup|install", path.name, re.I) else []   # Inno Setup installer
+        subprocess.Popen([str(path), *silent])
+        return "The new version is being installed."
     if kind == "appimage":
         target = Path(os.environ.get("APPIMAGE") or "")
         if not target.is_file():

@@ -19,10 +19,12 @@ import ai_agent as AI
 import backend as B
 import content as C
 import installed as I
+import sys
 import intro
 import library as L
 import updater as U
 import username_gate as G
+import window_fx as FX
 
 try:
     import logo_data                         # embedded Supersonic logo + icon (works inside the .exe too)
@@ -1902,7 +1904,7 @@ class SettingsPage(Page):
     TAB_CARDS = {
         "General": None,                                   # everything (the six mockup cards first)
         "Performance": ["PERFORMANCE SETTINGS", "TRANSLATION"],
-        "Minecraft": ["MINECRAFT SETTINGS"],
+        "Minecraft": ["MINECRAFT SETTINGS", "TRANSLATION"],
         "Launcher": ["LAUNCHER SETTINGS"],
         "SS Agent": ["SS AGENT (AI)"],
         "Updates": ["LAUNCHER SETTINGS", "APP UPDATES & STORAGE", "SUPERSONIC MODS"],
@@ -1967,12 +1969,6 @@ class SettingsPage(Page):
                  lambda: B.open_path(B.MC_ROOT), {}),
                 ("Automatically Install Java", "Install recommended Java if missing.", "switch", "auto_java", None, {}),
                 ("Use Native Libraries", "Use native libraries for better performance.", "switch", "native_libs", None, {}),
-                ("Renderer", "OpenGL = normal. Vulkan (Zink) = Linux: whole game on Vulkan, every mod and Iris shader works (recommended). Vulkan (VulkanMod) = experimental, no shaders yet.", "menu", "renderer",
-                 ["OpenGL", "Vulkan (VulkanMod)", "Vulkan (Zink)"], {}),
-                ("Vulkan: Skip Renderer Mods", "Auto = skip Sodium/Iris-type mods (safe). Off = load every mod (experimental, game may not start).", "menu", "vulkan_skip_mods",
-                 ["Auto (safe)", "Off (load all)"], {}),
-                ("Zink: Save SPIR-V", "Experimental: keep the SPIR-V that Zink generates in the Supersonic cache (uses some disk, for inspection and the future native backend).", "switch", "zink_capture_spirv", None, {}),
-                ("Vulkan: GL Translation", "Experimental: route mods' direct OpenGL calls to the Vulkan translation layer.", "switch", "vulkan_gl_translation", None, {}),
                 ("Launcher Visibility", "Keep launcher open while Minecraft is running.", "switch", "keep_launcher_open", None, {})]),
             ("LAUNCHER SETTINGS", [
                 ("Check for Updates", "Automatically check for launcher updates.", "switch", "check_updates", None, {}),
@@ -1993,16 +1989,19 @@ class SettingsPage(Page):
                 ("Backup Instances", "Backup instances to cloud.", "button", "Manage", self.backup, {}),
                 ("Restore from Backup", "Restore instances from cloud backup.", "button", "Restore", self.restore, {})]),
             ("TRANSLATION", [
-                ("OpenGL → D3D12", "Windows only. Auto picks D3D12 when your PC supports it.", "menu",
-                 "translation_mode", list(B.TRANSLATION_MODES), dict(after=self.translation_changed)),
+                ("Graphics API", "Translate once, then use the cache.", "menu", "graphics_api",
+                 B.graphics_options(sys.platform.startswith("win"), B.vulkan_supported()), dict(after=self.graphics_changed, width=160)),
+                ("Window Animations", "Magic lamp when the launcher hides for the game, shatter when it closes.", "switch", "window_fx", None, {}),
+                ("Vulkan: Skip Renderer Mods", "Auto = skip Sodium/Iris-type mods (safe). Off = load every mod (experimental, game may not start).", "menu", "vulkan_skip_mods",
+                 ["Auto (safe)", "Off (load all)"], {}),
+                ("Zink: Save SPIR-V", "Experimental: keep the SPIR-V that Zink generates in the Supersonic cache (uses some disk, for inspection and the future native backend).", "switch", "zink_capture_spirv", None, {}),
+                ("Vulkan: GL Translation", "Experimental: route mods' direct OpenGL calls to the Vulkan translation layer.", "switch", "vulkan_gl_translation", None, {}),
                 ("Translated Files", "Where translated files used by GPU/CPU while playing are kept.", "menu",
                  "translation_folder", list(B.TRANSLATION_FOLDERS), dict(width=160)),
                 ("Translation Folder", "Open the folder with translated files.", "button", "Open Folder",
                  self.open_translation, {}),
                 ("Translation Engine", "Download / repair the D3D12 engine files (Retry after a failed download).", "button",
                  "Download", self.download_engine, {}),
-                ("Translate Now (cached)", "Translate this instance's mods and shader packs for D3D12 now. Anything translated before comes from the cache, so only new or changed files take time.", "button", "Translate",
-                 lambda: self.app.pretranslate(manual=True), {}),
                 ("Translated Cache", "Delete translated shader files (rebuilt automatically).", "button", "Clear",
                  self.clear_translation, {}),
                 ("Shader Cache Limit", "Compiled shaders are saved per shader pack + settings (GB).", "menu",
@@ -2017,7 +2016,7 @@ class SettingsPage(Page):
                 ("Send Logs to AI", "Attach crash logs (user name removed) when you ask about errors.", "switch",
                  "ai_send_logs", None, {})]),
             ("APP UPDATES & STORAGE", [
-                ("Auto Update", "Install a new Supersonic Client release from GitHub automatically (Linux: AppImage, .deb or .rpm).",
+                ("Auto Update", "Install a new Supersonic Client release from GitHub automatically (Windows: .exe, Linux: AppImage, .deb or .rpm).",
                  "switch", "auto_update", None, {}),
                 ("Check for Update", "Look for a new release now.", "button", "Check Now",
                  lambda: self.app.check_for_update(manual=True), {}),
@@ -2033,6 +2032,9 @@ class SettingsPage(Page):
                 ("Mods Repository", "Open the GitHub repository with the mods.", "button", "Open",
                  lambda: webbrowser.open(f"https://github.com/{self.app.custom_mods.repo}"), {})]),
         ]
+        cfg = self.app.cfg
+        cfg.data["graphics_api"] = B.graphics_current(cfg.get("renderer"), cfg.get("translation_mode"),
+                                                      sys.platform.startswith("win"))
         wanted = self.TAB_CARDS[self.tab]
         if wanted:
             sections = [sec for sec in sections if sec[0] in wanted]
@@ -2063,6 +2065,13 @@ class SettingsPage(Page):
                                          wraplength=290)
                 self.mods_status.pack(anchor="w", padx=16, pady=(2, 12))
         self.build_side()
+
+    def graphics_changed(self, *_):
+        cfg = self.app.cfg
+        renderer, mode = B.graphics_apply(str(cfg.get("graphics_api")))
+        cfg.set("renderer", renderer)
+        cfg.set("translation_mode", mode)
+        self.translation_changed(*_)
 
     def row(self, parent, title, desc, kind, key, values, opts):
         cfg = self.app.cfg
@@ -3070,7 +3079,7 @@ class App(ctk.CTk):
         foot = ctk.CTkFrame(bottom, fg_color="transparent")
         foot.pack(fill="x", pady=(14, 0))
         label(foot, "SUPERSONIC CLIENT", 11, color=MUTED, anchor="w").pack(anchor="w", padx=4)
-        label(foot, "© 2026 Supersonic Client", 10, color="#5D6B85", anchor="w").pack(anchor="w", padx=4)
+        label(foot, "© 2027 Supersonic Client", 10, color="#5D6B85", anchor="w").pack(anchor="w", padx=4)
         label(foot, "All rights reserved.", 10, color="#5D6B85", anchor="w").pack(anchor="w", padx=4, pady=(0, 6))
         for text, key, icon, color in (("Website", "website_url", "globe", MUTED), ("Discord", "discord_url", "discord", "#5B7CFA"),
                                        ("GitHub", "github_url", "github", MUTED)):
@@ -3124,7 +3133,28 @@ class App(ctk.CTk):
     def on_close(self):
         if self.cfg.get("confirm_exit") and not messagebox.askyesno("Exit", "Close Supersonic Client?"):
             return
-        self.destroy()
+        if getattr(self, "closing", False):
+            return
+        self.closing = True
+        if self.cfg.get("window_fx"):
+            FX.shatter(self, self.destroy)
+        else:
+            self.destroy()
+
+    def hide_for_game(self):
+        self.lamp = None
+        if self.cfg.get("window_fx"):
+            image, box = FX.magic_lamp(self, self.withdraw)
+            self.lamp = (image, box) if image is not None else None
+        else:
+            self.withdraw()
+
+    def show_after_game(self):
+        lamp, self.lamp = getattr(self, "lamp", None), None
+        if lamp:
+            FX.magic_lamp(self, self.deiconify, image=lamp[0], box=lamp[1], restore=True)
+        else:
+            self.deiconify()
 
     @property
     def inst(self):
@@ -3163,7 +3193,6 @@ class App(ctk.CTk):
         self.bg(self.load_addon_icons)
         self.warm_instance()
         self.after(300, self.sync_custom_mods)           # check the mods repo for new / updated mods
-        self.after(7000, self.pretranslate)              # D3D12: translate what is new, the rest comes from the cache
         self.after(2500, self.share_files)               # link duplicate mods / packs to the shared library
         self.after(5000, self.check_for_update)          # newer GitHub release? (Linux)
         self.after(900, self.warm_translation)           # fill the translation folder (engine DLLs, shadow JRE)
@@ -3258,7 +3287,6 @@ class App(ctk.CTk):
     def launch_game(self, server=None, auto_fixed=False):
         if self.running:
             return
-        self.pretranslate()                                    # no-op unless D3D12 translation is in use
         if G.needs_username(self.cfg.data):                    # a custom player name is required to play
             self.ensure_username(lambda: None)
             return
@@ -3295,11 +3323,11 @@ class App(ctk.CTk):
                     self.log(f"Rendering: OpenGL ({proc.translation_note})")
                 hide = not self.cfg.get("keep_launcher_open")
                 if hide:
-                    self.ui(self.withdraw)
+                    self.ui(self.hide_for_game)
                 started = time.time()
                 proc.wait()
                 if hide:
-                    self.ui(self.deiconify)
+                    self.ui(self.show_after_game)
                 lived = time.time() - started
                 if proc.returncode or lived < 25:
                     # "Game is running!" must not stay on screen after the process is gone
@@ -3537,7 +3565,7 @@ class App(ctk.CTk):
         kind = U.install_kind()
         if kind is None:
             if manual:
-                self.toast("Auto update works on Linux only", AMBER)
+                self.toast("Auto update works in the installed Windows / Linux app", AMBER)
             return
         if getattr(self, "updating", False) or not (manual or self.cfg.get("auto_update")):
             return
@@ -3547,7 +3575,7 @@ class App(ctk.CTk):
 
         def work():
             try:
-                info = U.check(VERSION, kind, B.http_get, repo=self.cfg.get("update_repo") or U.UPDATE_REPO)
+                info = U.check(VERSION, kind, B.http_get, repo=self.cfg.get("update_repo") or U.default_repo(kind))
                 if not info:
                     if manual:
                         self.ui(self.toast, f"Supersonic Client v{VERSION} is up to date", GREEN)
@@ -3562,6 +3590,8 @@ class App(ctk.CTk):
                 msg = U.apply(kind, path)
                 self.log(f"Update v{info['version']}: {msg}")
                 self.ui(self.toast, f"✓ v{info['version']}: {msg}", GREEN)
+                if kind == "exe":                                  # the installer replaces the files: close
+                    self.ui(self.after, 1500, self.destroy)
             except Exception as exc:                               # noqa: BLE001
                 self.log(f"Update failed: {exc}")
                 if manual:
