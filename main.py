@@ -1991,6 +1991,7 @@ class SettingsPage(Page):
             ("TRANSLATION", [
                 ("Graphics API", "Translate once, then use the cache.", "menu", "graphics_api",
                  B.graphics_options(sys.platform.startswith("win"), B.vulkan_supported()), dict(after=self.graphics_changed, width=160)),
+                ("D3D12: Multi-threaded GL", "Experimental: may raise FPS. Turn off if the game crashes or glitches.", "switch", "d3d12_glthread", None, {}),
                 ("Window Animations", "Magic lamp when the launcher hides for the game, shatter when it closes.", "switch", "window_fx", None, {}),
                 ("Vulkan: Skip Renderer Mods", "Auto = skip Sodium/Iris-type mods (safe). Off = load every mod (experimental, game may not start).", "menu", "vulkan_skip_mods",
                  ["Auto (safe)", "Off (load all)"], {}),
@@ -3315,7 +3316,9 @@ class App(ctk.CTk):
                 self.log(f"Launched {inst.name} ({inst.mc})")
                 self.launcher.report_priority(proc, self.log)
                 self.launcher.watch_renderer(
-                    proc, inst.dir / "launcher_output.log", self.cfg.get("renderer"),
+                    proc, inst.dir / "launcher_output.log",
+                    B.graphics_current(self.cfg.get("renderer"), self.cfg.get("translation_mode"),
+                                       sys.platform.startswith("win")),
                     lambda msg, ok: (self.log(msg), None if ok else self.ui(self.toast, msg, AMBER)))
                 if proc.translation:
                     self.log("Rendering: OpenGL → D3D12 translation")

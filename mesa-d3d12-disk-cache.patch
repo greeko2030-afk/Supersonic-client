@@ -1,0 +1,1182 @@
+diff -ru orig/meson.build mesa-25.2.8/meson.build
+--- orig/meson.build	2026-12-29 16:42:00.926948099 +0000
++++ mesa-25.2.8/meson.build	2026-12-29 16:42:04.420473401 +0000
+@@ -967,7 +967,6 @@
+ endif
+ 
+ with_shader_cache = get_option('shader-cache') \
+-  .require(host_machine.system() != 'windows', error_message : 'Shader Cache does not currently work on Windows') \
+   .allowed()
+ 
+ if with_shader_cache
+Only in mesa-25.2.8/src/compiler: __pycache__
+Only in mesa-25.2.8/src/compiler/nir: __pycache__
+diff -ru orig/src/gallium/drivers/d3d12/d3d12_pipeline_state.cpp mesa-25.2.8/src/gallium/drivers/d3d12/d3d12_pipeline_state.cpp
+--- orig/src/gallium/drivers/d3d12/d3d12_pipeline_state.cpp	2026-12-29 16:42:02.162609633 +0000
++++ mesa-25.2.8/src/gallium/drivers/d3d12/d3d12_pipeline_state.cpp	2026-12-29 16:42:04.421086569 +0000
+@@ -37,7 +37,9 @@
+ #include <directx/d3dx12_pipeline_state_stream.h>
+ #endif
+ 
++#include "util/disk_cache.h"
+ #include "util/hash_table.h"
++#include "util/mesa-sha1.h"
+ #include "util/set.h"
+ #include "util/u_memory.h"
+ #include "util/u_prim.h"
+@@ -266,6 +268,77 @@
+    }
+ }
+ 
++/* Compiled pipeline blobs on disk. Creating a PSO makes the GPU driver compile DXIL to machine code; with the
++ * blob of a previous run that step is skipped. The key is made of the shader bytecode and the fixed state, so a
++ * changed or new shader gets a new key. D3D12 rejects a blob that does not fit (other GPU, updated driver):
++ * the pipeline is then built normally and the entry replaced. */
++static void
++hash_bytecode(struct mesa_sha1 *ctx, const D3D12_SHADER_BYTECODE &code)
++{
++   uint64_t len = code.BytecodeLength;
++   _mesa_sha1_update(ctx, &len, sizeof(len));
++   if (len)
++      _mesa_sha1_update(ctx, code.pShaderBytecode, len);
++}
++
++#define HASH(v) _mesa_sha1_update(&ctx, &(v), sizeof(v))
++
++static void
++gfx_pso_disk_key(struct disk_cache *cache, const D3D12_GRAPHICS_PIPELINE_STATE_DESC &d, cache_key key)
++{
++   struct mesa_sha1 ctx;
++   unsigned char sha1[SHA1_DIGEST_LENGTH];
++
++   _mesa_sha1_init(&ctx);
++   hash_bytecode(&ctx, d.VS);
++   hash_bytecode(&ctx, d.HS);
++   hash_bytecode(&ctx, d.DS);
++   hash_bytecode(&ctx, d.GS);
++   hash_bytecode(&ctx, d.PS);
++   /* field by field: these structs contain padding bytes */
++   HASH(d.BlendState.AlphaToCoverageEnable);
++   HASH(d.BlendState.IndependentBlendEnable);
++   for (unsigned i = 0; i < 8; i++) {
++      const D3D12_RENDER_TARGET_BLEND_DESC &rt = d.BlendState.RenderTarget[i];
++      HASH(rt.BlendEnable); HASH(rt.LogicOpEnable);
++      HASH(rt.SrcBlend); HASH(rt.DestBlend); HASH(rt.BlendOp);
++      HASH(rt.SrcBlendAlpha); HASH(rt.DestBlendAlpha); HASH(rt.BlendOpAlpha);
++      HASH(rt.LogicOp); HASH(rt.RenderTargetWriteMask);
++   }
++   HASH(d.SampleMask);
++   HASH(d.RasterizerState);
++   HASH(d.DepthStencilState.DepthEnable); HASH(d.DepthStencilState.DepthWriteMask);
++   HASH(d.DepthStencilState.DepthFunc); HASH(d.DepthStencilState.StencilEnable);
++   HASH(d.DepthStencilState.StencilReadMask); HASH(d.DepthStencilState.StencilWriteMask);
++   HASH(d.DepthStencilState.FrontFace); HASH(d.DepthStencilState.BackFace);
++   for (unsigned i = 0; i < d.InputLayout.NumElements; i++) {
++      const D3D12_INPUT_ELEMENT_DESC &e = d.InputLayout.pInputElementDescs[i];
++      _mesa_sha1_update(&ctx, e.SemanticName, strlen(e.SemanticName) + 1);
++      HASH(e.SemanticIndex); HASH(e.Format); HASH(e.InputSlot);
++      HASH(e.AlignedByteOffset); HASH(e.InputSlotClass); HASH(e.InstanceDataStepRate);
++   }
++   HASH(d.IBStripCutValue);
++   HASH(d.PrimitiveTopologyType);
++   HASH(d.NumRenderTargets);
++   HASH(d.RTVFormats);
++   HASH(d.DSVFormat);
++   HASH(d.SampleDesc);
++   _mesa_sha1_final(&ctx, sha1);
++   disk_cache_compute_key(cache, sha1, sizeof(sha1), key);
++}
++
++#undef HASH
++
++static void
++store_pso_blob(struct disk_cache *cache, const cache_key key, ID3D12PipelineState *pso)
++{
++   ID3DBlob *blob = NULL;
++   if (SUCCEEDED(pso->GetCachedBlob(&blob)) && blob) {
++      disk_cache_put(cache, key, blob->GetBufferPointer(), blob->GetBufferSize(), NULL);
++      blob->Release();
++   }
++}
++
+ static ID3D12PipelineState *
+ create_gfx_pipeline_state(struct d3d12_context *ctx)
+ {
+@@ -387,30 +460,49 @@
+ 
+    pso_desc.Flags = D3D12_PIPELINE_STATE_FLAG_NONE;
+ 
+-   ID3D12PipelineState *ret;
++   ID3D12PipelineState *ret = NULL;
+ 
+-   HRESULT hr;
+-   if (screen->opts14.IndependentFrontAndBackStencilRefMaskSupported) {
+-      D3D12_PIPELINE_STATE_STREAM_DESC pso_stream_desc{
+-          sizeof(pso_desc),
+-          &pso_desc
+-      };
+-
+-      if (FAILED(hr = screen->dev->CreatePipelineState(&pso_stream_desc,
+-                                                       IID_PPV_ARGS(&ret)))) {
+-         std::_Exit(hr);
+-         return NULL;
++   cache_key key;
++   void *cached_blob = NULL;
++   size_t cached_size = 0;
++   if (screen->disk_cache) {
++      gfx_pso_disk_key(screen->disk_cache, pso_desc.GraphicsDescV0(), key);
++      cached_blob = disk_cache_get(screen->disk_cache, key, &cached_size);
++      if (cached_blob) {
++         cached_pso.pCachedBlob = cached_blob;
++         cached_pso.CachedBlobSizeInBytes = cached_size;
+       }
+-   } 
+-   else {
+-      D3D12_GRAPHICS_PIPELINE_STATE_DESC v0desc = pso_desc.GraphicsDescV0();
+-      if (FAILED(hr = screen->dev->CreateGraphicsPipelineState(&v0desc,
+-                                                               IID_PPV_ARGS(&ret)))) {
+-         std::_Exit(hr);
+-         return NULL;
++   }
++
++   auto create = [&]() -> HRESULT {
++      if (screen->opts14.IndependentFrontAndBackStencilRefMaskSupported) {
++         D3D12_PIPELINE_STATE_STREAM_DESC pso_stream_desc{
++             sizeof(pso_desc),
++             &pso_desc
++         };
++         return screen->dev->CreatePipelineState(&pso_stream_desc, IID_PPV_ARGS(&ret));
+       }
++      D3D12_GRAPHICS_PIPELINE_STATE_DESC v0desc = pso_desc.GraphicsDescV0();
++      return screen->dev->CreateGraphicsPipelineState(&v0desc, IID_PPV_ARGS(&ret));
++   };
++
++   HRESULT hr = create();
++   bool from_cache = cached_blob && SUCCEEDED(hr);
++   if (FAILED(hr) && cached_blob) {
++      /* stale blob: build the pipeline without it */
++      cached_pso.pCachedBlob = NULL;
++      cached_pso.CachedBlobSizeInBytes = 0;
++      hr = create();
++   }
++   free(cached_blob);
++   if (FAILED(hr)) {
++      std::_Exit(hr);
++      return NULL;
+    }
+ 
++   if (screen->disk_cache && !from_cache)
++      store_pso_blob(screen->disk_cache, key, ret);
++
+    return ret;
+ }
+ 
+@@ -531,13 +623,42 @@
+ 
+    pso_desc.Flags = D3D12_PIPELINE_STATE_FLAG_NONE;
+ 
+-   ID3D12PipelineState *ret;
+-   if (FAILED(screen->dev->CreateComputePipelineState(&pso_desc,
+-                                                      IID_PPV_ARGS(&ret)))) {
++   ID3D12PipelineState *ret = NULL;
++
++   cache_key key;
++   void *cached_blob = NULL;
++   size_t cached_size = 0;
++   if (screen->disk_cache) {
++      struct mesa_sha1 sha_ctx;
++      unsigned char sha1[SHA1_DIGEST_LENGTH];
++      _mesa_sha1_init(&sha_ctx);
++      _mesa_sha1_update(&sha_ctx, "compute", 7);
++      hash_bytecode(&sha_ctx, pso_desc.CS);
++      _mesa_sha1_final(&sha_ctx, sha1);
++      disk_cache_compute_key(screen->disk_cache, sha1, sizeof(sha1), key);
++      cached_blob = disk_cache_get(screen->disk_cache, key, &cached_size);
++      if (cached_blob) {
++         pso_desc.CachedPSO.pCachedBlob = cached_blob;
++         pso_desc.CachedPSO.CachedBlobSizeInBytes = cached_size;
++      }
++   }
++
++   HRESULT hr = screen->dev->CreateComputePipelineState(&pso_desc, IID_PPV_ARGS(&ret));
++   bool from_cache = cached_blob && SUCCEEDED(hr);
++   if (FAILED(hr) && cached_blob) {
++      pso_desc.CachedPSO.pCachedBlob = NULL;
++      pso_desc.CachedPSO.CachedBlobSizeInBytes = 0;
++      hr = screen->dev->CreateComputePipelineState(&pso_desc, IID_PPV_ARGS(&ret));
++   }
++   free(cached_blob);
++   if (FAILED(hr)) {
+       debug_printf("D3D12: CreateComputePipelineState failed!\n");
+       return NULL;
+    }
+ 
++   if (screen->disk_cache && !from_cache)
++      store_pso_blob(screen->disk_cache, key, ret);
++
+    return ret;
+ }
+ 
+diff -ru orig/src/gallium/drivers/d3d12/d3d12_screen.cpp mesa-25.2.8/src/gallium/drivers/d3d12/d3d12_screen.cpp
+--- orig/src/gallium/drivers/d3d12/d3d12_screen.cpp	2026-12-29 16:42:02.163562672 +0000
++++ mesa-25.2.8/src/gallium/drivers/d3d12/d3d12_screen.cpp	2026-12-29 16:42:04.421420204 +0000
+@@ -23,6 +23,9 @@
+ 
+ #include "d3d12_screen.h"
+ 
++#include "util/disk_cache.h"
++#include "util/mesa-sha1.h"
++
+ #include "d3d12_bufmgr.h"
+ #ifdef HAVE_GALLIUM_D3D12_GRAPHICS
+ #include "d3d12_compiler.h"
+@@ -594,9 +597,36 @@
+    return true;
+ }
+ 
++static struct disk_cache *
++d3d12_get_disk_shader_cache(struct pipe_screen *pscreen)
++{
++   return d3d12_screen(pscreen)->disk_cache;
++}
++
++/* The cache key changes with this driver build, so an updated engine never reads entries of an older one.
++ * disk_cache_create() returns NULL when the cache is disabled; everything then behaves as before. */
++static void
++d3d12_init_disk_cache(struct d3d12_screen *screen)
++{
++   struct mesa_sha1 sha1_ctx;
++   unsigned char sha1[SHA1_DIGEST_LENGTH];
++   char cache_id[SHA1_DIGEST_STRING_LENGTH];
++
++   _mesa_sha1_init(&sha1_ctx);
++   if (!disk_cache_get_function_identifier((void *)d3d12_init_disk_cache, &sha1_ctx))
++      return;
++   _mesa_sha1_final(&sha1_ctx, sha1);
++   _mesa_sha1_format(cache_id, sha1);
++   screen->disk_cache = disk_cache_create("d3d12", cache_id, 0);
++}
++
+ void
+ d3d12_deinit_screen(struct d3d12_screen *screen)
+ {
++   if (screen->disk_cache) {
++      disk_cache_destroy(screen->disk_cache);   /* flushes pending writes */
++      screen->disk_cache = NULL;
++   }
+ #ifdef HAVE_GALLIUM_D3D12_GRAPHICS
+    if (screen->max_feature_level >= D3D_FEATURE_LEVEL_11_0) {
+       if (screen->rtv_pool) {
+@@ -1715,5 +1745,8 @@
+    d3d12_init_compute_caps(screen);
+    d3d12_init_screen_caps(screen);
+ 
++   d3d12_init_disk_cache(screen);
++   screen->base.get_disk_shader_cache = d3d12_get_disk_shader_cache;
++
+    return true;
+ }
+diff -ru orig/src/gallium/drivers/d3d12/d3d12_screen.h mesa-25.2.8/src/gallium/drivers/d3d12/d3d12_screen.h
+--- orig/src/gallium/drivers/d3d12/d3d12_screen.h	2026-12-29 16:42:02.163645603 +0000
++++ mesa-25.2.8/src/gallium/drivers/d3d12/d3d12_screen.h	2026-12-29 16:42:04.421670068 +0000
+@@ -69,6 +69,9 @@
+ 
+ struct d3d12_screen {
+    struct pipe_screen base;
++
++   /* GLSL -> NIR results kept on disk; the GL state tracker reads it through get_disk_shader_cache */
++   struct disk_cache *disk_cache;
+    struct sw_winsys *winsys;
+    LUID adapter_luid;
+    char driver_uuid[PIPE_UUID_SIZE];
+diff -ru orig/src/gallium/frontends/wgl/stw_context.c mesa-25.2.8/src/gallium/frontends/wgl/stw_context.c
+--- orig/src/gallium/frontends/wgl/stw_context.c	2026-12-29 16:42:02.731094147 +0000
++++ mesa-25.2.8/src/gallium/frontends/wgl/stw_context.c	2026-12-30 03:44:01.333989102 +0000
+@@ -52,6 +52,18 @@
+ #include "stw_tls.h"
+ 
+ #include "main/context.h"
++#include "main/glthread.h"
++#include "util/u_debug.h"
++
++/* Wait for the GL thread of the context that is current on this thread. Must be called BEFORE a framebuffer
++ * lock is taken: the GL thread may need that lock to finish its queued commands. No-op without glthread. */
++void
++stw_glthread_finish_current(void)
++{
++   struct stw_context *ctx = stw_current_context();
++   if (ctx && ctx->st)
++      _mesa_glthread_finish(ctx->st->ctx);
++}
+ 
+ struct stw_context *
+ stw_current_context(void)
+@@ -252,6 +264,10 @@
+ 
+    ctx->st->frontend_context = (void *) ctx;
+ 
++   /* Run the GL driver on its own thread (like the DRI frontend on Linux). Opt-in: mesa_glthread=true */
++   if (debug_get_bool_option("mesa_glthread", false))
++      _mesa_glthread_init(ctx->st->ctx);
++
+    if (ctx->st->cso_context) {
+       ctx->hud = hud_create(ctx->st->cso_context, NULL, ctx->st,
+                             st_context_invalidate_state);
+@@ -299,6 +315,8 @@
+ void
+ stw_destroy_context(struct stw_context *ctx)
+ {
++   _mesa_glthread_finish(ctx->st->ctx);
++
+    if (ctx->hud) {
+       hud_destroy(ctx->hud, NULL);
+    }
+@@ -436,6 +454,9 @@
+       return false;
+ 
+    old_ctx = stw_current_context();
++   stw_glthread_finish_current();
++   if (ctx && ctx != old_ctx)
++      _mesa_glthread_finish(ctx->st->ctx);
+    if (old_ctx != NULL) {
+       if (old_ctx == ctx) {
+          if (old_ctx->current_framebuffer == fb && old_ctx->current_read_framebuffer == fbRead) {
+@@ -535,6 +556,7 @@
+       return NULL;
+ 
+    /* This call locks fb's mutex */
++   stw_glthread_finish_current();
+    struct stw_framebuffer *fb = stw_framebuffer_from_hdc(hDC);
+    if (!fb) {
+       /* Applications should call SetPixelFormat before creating a context,
+diff -ru orig/src/gallium/frontends/wgl/stw_context.h mesa-25.2.8/src/gallium/frontends/wgl/stw_context.h
+--- orig/src/gallium/frontends/wgl/stw_context.h	2026-12-29 16:42:02.731181947 +0000
++++ mesa-25.2.8/src/gallium/frontends/wgl/stw_context.h	2026-12-30 03:44:01.334206305 +0000
+@@ -81,4 +81,6 @@
+ 
+ void stw_notify_current_locked( struct stw_framebuffer *fb );
+ 
++void stw_glthread_finish_current(void);
++
+ #endif /* STW_CONTEXT_H */
+diff -ru orig/src/gallium/frontends/wgl/stw_framebuffer.c mesa-25.2.8/src/gallium/frontends/wgl/stw_framebuffer.c
+--- orig/src/gallium/frontends/wgl/stw_framebuffer.c	2026-12-29 16:42:02.731892400 +0000
++++ mesa-25.2.8/src/gallium/frontends/wgl/stw_framebuffer.c	2026-12-30 03:44:01.334353943 +0000
+@@ -597,6 +597,7 @@
+    if (!stw_dev)
+       return false;
+ 
++   stw_glthread_finish_current();
+    fb = stw_framebuffer_from_hdc( hdc );
+    if (fb == NULL)
+       return false;
+@@ -775,6 +776,7 @@
+    if (!stw_dev)
+       return false;
+ 
++   stw_glthread_finish_current();
+    fb = stw_framebuffer_from_hdc( hdc );
+    if (fb == NULL)
+       return false;
+diff -ru orig/src/gallium/frontends/wgl/stw_gdishim.c mesa-25.2.8/src/gallium/frontends/wgl/stw_gdishim.c
+--- orig/src/gallium/frontends/wgl/stw_gdishim.c	2026-12-29 16:42:02.731968863 +0000
++++ mesa-25.2.8/src/gallium/frontends/wgl/stw_gdishim.c	2026-12-30 03:44:01.334676907 +0000
+@@ -25,6 +25,7 @@
+  * stw_gdishim acts as a shim layer to provide the APIs required for gallium.
+  */
+ 
++#include "stw_context.h"
+ #include "stw_gdishim.h"
+ #include "stw_pixelformat.h"
+ #include "stw_framebuffer.h"
+@@ -59,6 +60,7 @@
+ #if 0
+    struct stw_framebuffer* fb;
+ 
++   stw_glthread_finish_current();
+    fb = stw_framebuffer_from_hdc(hdc);
+    if (fb && fb->pfi) {
+       fb->pfi->iPixelFormat = format;
+diff -ru orig/src/gallium/frontends/wgl/stw_pixelformat.c mesa-25.2.8/src/gallium/frontends/wgl/stw_pixelformat.c
+--- orig/src/gallium/frontends/wgl/stw_pixelformat.c	2026-12-29 16:42:02.732358351 +0000
++++ mesa-25.2.8/src/gallium/frontends/wgl/stw_pixelformat.c	2026-12-30 03:44:01.335043000 +0000
+@@ -25,6 +25,7 @@
+  *
+  **************************************************************************/
+ 
++#include "stw_context.h"
+ #include "util/format/u_formats.h"
+ #include "pipe/p_defines.h"
+ #include "pipe/p_screen.h"
+@@ -403,6 +404,7 @@
+     * This also allows to use a OpenGL DLL / ICD without installing.
+     */
+    struct stw_framebuffer *fb;
++   stw_glthread_finish_current();
+    fb = stw_framebuffer_from_hdc(hdc);
+    if (fb) {
+       const struct stw_pixelformat_info *pfi = fb->pfi;
+diff -ru orig/src/gallium/frontends/wgl/stw_st.c mesa-25.2.8/src/gallium/frontends/wgl/stw_st.c
+--- orig/src/gallium/frontends/wgl/stw_st.c	2026-12-29 16:42:02.732475031 +0000
++++ mesa-25.2.8/src/gallium/frontends/wgl/stw_st.c	2026-12-30 03:44:01.335407833 +0000
+@@ -33,6 +33,8 @@
+ #include "state_tracker/st_context.h"
+ 
+ #include "stw_st.h"
++#include "main/glthread.h"
++#include "state_tracker/st_context.h"
+ #include "stw_device.h"
+ #include "stw_framebuffer.h"
+ #include "stw_pixelformat.h"
+@@ -417,6 +419,8 @@
+    struct pipe_fence_handle **pfence = NULL;
+    struct pipe_fence_handle *fence = NULL;
+ 
++   _mesa_glthread_finish(st->ctx);
++
+    args.st = st;
+    args.stwfb = stwfb;
+    args.flags = flags;
+Only in mesa-25.2.8/src/mapi/glapi/gen: __pycache__
+Only in mesa-25.2.8/src/mesa/main: __pycache__
+diff -ru orig/src/util/disk_cache.c mesa-25.2.8/src/util/disk_cache.c
+--- orig/src/util/disk_cache.c	2026-12-29 16:42:04.128477965 +0000
++++ mesa-25.2.8/src/util/disk_cache.c	2026-12-29 16:42:04.421971877 +0000
+@@ -24,18 +24,21 @@
+ #ifdef ENABLE_SHADER_CACHE
+ 
+ #include <ctype.h>
+-#include <ftw.h>
+ #include <string.h>
+ #include <stdlib.h>
+ #include <stdio.h>
+-#include <sys/file.h>
+ #include <sys/types.h>
+ #include <sys/stat.h>
+-#include <sys/mman.h>
+ #include <fcntl.h>
+ #include <errno.h>
+-#include <dirent.h>
+ #include <inttypes.h>
++#include "util/detect_os.h"
++#if !DETECT_OS_WINDOWS
++#include <ftw.h>
++#include <sys/file.h>
++#include <sys/mman.h>
++#include <dirent.h>
++#endif
+ 
+ #include "util/compress.h"
+ #include "util/crc32.h"
+diff -ru orig/src/util/disk_cache_os.c mesa-25.2.8/src/util/disk_cache_os.c
+--- orig/src/util/disk_cache_os.c	2026-12-29 16:42:04.128645114 +0000
++++ mesa-25.2.8/src/util/disk_cache_os.c	2026-12-29 16:42:04.422289513 +0000
+@@ -81,8 +81,508 @@
+ 
+ #ifdef ENABLE_SHADER_CACHE
+ 
++#include <stdlib.h>
++#include <string.h>
++#include "util/blob.h"
++#include "util/compress.h"
++#include "util/ralloc.h"
++#include "util/rand_xor.h"
++#include "util/mesa-sha1.h"
++#include "util/u_atomic.h"
++#include "util/macros.h"
++#include "disk_cache_os.h"
++
++/* portable entry format, used by every platform */
++static void *
++parse_and_validate_cache_item(struct disk_cache *cache, void *cache_item,
++                              size_t cache_item_size, size_t *size)
++{
++   uint8_t *uncompressed_data = NULL;
++
++   struct blob_reader ci_blob_reader;
++   blob_reader_init(&ci_blob_reader, cache_item, cache_item_size);
++
++   size_t header_size = cache->driver_keys_blob_size;
++   const void *keys_blob = blob_read_bytes(&ci_blob_reader, header_size);
++   if (ci_blob_reader.overrun)
++      goto fail;
++
++   /* Check for extremely unlikely hash collisions */
++   if (memcmp(cache->driver_keys_blob, keys_blob, header_size) != 0) {
++      assert(!"Mesa cache keys mismatch!");
++      goto fail;
++   }
++
++   uint32_t md_type = blob_read_uint32(&ci_blob_reader);
++   if (ci_blob_reader.overrun)
++      goto fail;
++
++   if (md_type == CACHE_ITEM_TYPE_GLSL) {
++      uint32_t num_keys = blob_read_uint32(&ci_blob_reader);
++      if (ci_blob_reader.overrun)
++         goto fail;
++
++      /* The cache item metadata is currently just used for distributing
++       * precompiled shaders, they are not used by Mesa so just skip them for
++       * now.
++       * TODO: pass the metadata back to the caller and do some basic
++       * validation.
++       */
++      const void UNUSED *metadata =
++         blob_read_bytes(&ci_blob_reader, num_keys * sizeof(cache_key));
++      if (ci_blob_reader.overrun)
++         goto fail;
++   }
++
++   /* Load the CRC that was created when the file was written. */
++   struct cache_entry_file_data *cf_data =
++      (struct cache_entry_file_data *)
++         blob_read_bytes(&ci_blob_reader, sizeof(struct cache_entry_file_data));
++   if (ci_blob_reader.overrun)
++      goto fail;
++
++   size_t cache_data_size = ci_blob_reader.end - ci_blob_reader.current;
++   const uint8_t *data = (uint8_t *) blob_read_bytes(&ci_blob_reader, cache_data_size);
++
++   /* Check the data for corruption */
++   if (cf_data->crc32 != util_hash_crc32(data, cache_data_size))
++      goto fail;
++
++   /* Uncompress the cache data */
++   uncompressed_data = malloc(cf_data->uncompressed_size);
++   if (!uncompressed_data)
++      goto fail;
++
++   if (cache->compression_disabled) {
++      if (cf_data->uncompressed_size != cache_data_size)
++         goto fail;
++
++      memcpy(uncompressed_data, data, cache_data_size);
++   } else {
++      if (!util_compress_inflate(data, cache_data_size, uncompressed_data,
++                                 cf_data->uncompressed_size))
++         goto fail;
++   }
++
++   if (size)
++      *size = cf_data->uncompressed_size;
++
++   return uncompressed_data;
++
++ fail:
++   if (uncompressed_data)
++      free(uncompressed_data);
++
++   return NULL;
++}
++
++static bool
++create_cache_item_header_and_blob(struct disk_cache_put_job *dc_job,
++                                  struct blob *cache_blob)
++{
++
++   /* Compress the cache item data */
++   size_t max_buf = util_compress_max_compressed_len(dc_job->size);
++   size_t compressed_size;
++   void *compressed_data;
++
++   if (dc_job->cache->compression_disabled) {
++      compressed_size = dc_job->size;
++      compressed_data = dc_job->data;
++   } else {
++      compressed_data = malloc(max_buf);
++      if (compressed_data == NULL)
++         return false;
++      compressed_size =
++         util_compress_deflate(dc_job->data, dc_job->size,
++                              compressed_data, max_buf);
++      if (compressed_size == 0)
++         goto fail;
++   }
++
++   /* Copy the driver_keys_blob, this can be used find information about the
++    * mesa version that produced the entry or deal with hash collisions,
++    * should that ever become a real problem.
++    */
++   if (!blob_write_bytes(cache_blob, dc_job->cache->driver_keys_blob,
++                         dc_job->cache->driver_keys_blob_size))
++      goto fail;
++
++   /* Write the cache item metadata. This data can be used to deal with
++    * hash collisions, as well as providing useful information to 3rd party
++    * tools reading the cache files.
++    */
++   if (!blob_write_uint32(cache_blob, dc_job->cache_item_metadata.type))
++      goto fail;
++
++   if (dc_job->cache_item_metadata.type == CACHE_ITEM_TYPE_GLSL) {
++      if (!blob_write_uint32(cache_blob, dc_job->cache_item_metadata.num_keys))
++         goto fail;
++
++      size_t metadata_keys_size =
++         dc_job->cache_item_metadata.num_keys * sizeof(cache_key);
++      if (!blob_write_bytes(cache_blob, dc_job->cache_item_metadata.keys[0],
++                            metadata_keys_size))
++         goto fail;
++   }
++
++   /* Create CRC of the compressed data. We will read this when restoring the
++    * cache and use it to check for corruption.
++    */
++   struct cache_entry_file_data cf_data;
++   cf_data.crc32 = util_hash_crc32(compressed_data, compressed_size);
++   cf_data.uncompressed_size = dc_job->size;
++
++   if (!blob_write_bytes(cache_blob, &cf_data, sizeof(cf_data)))
++      goto fail;
++
++   /* Finally copy the compressed cache blob */
++   if (!blob_write_bytes(cache_blob, compressed_data, compressed_size))
++      goto fail;
++
++   if (!dc_job->cache->compression_disabled)
++      free(compressed_data);
++
++   return true;
++
++ fail:
++   if (!dc_job->cache->compression_disabled)
++      free(compressed_data);
++
++   return false;
++}
++
+ #if DETECT_OS_WINDOWS
+-/* TODO: implement disk cache support on windows */
++/* Windows disk cache: the multi-file layout of the POSIX code (<dir>/xx/<38 hex>), the same entry format,
++ * CRC and compression (shared helpers above). Entries are written to a temp file and renamed, so a reader
++ * never sees a half written entry. Size is counted at start-up and kept in memory per process. */
++
++#include <windows.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++#define CACHE_DIR_NAME "mesa_shader_cache"
++
++static wchar_t *
++to_wide(const char *utf8)
++{
++   int n = MultiByteToWideChar(CP_UTF8, 0, utf8, -1, NULL, 0);
++   wchar_t *w = n > 0 ? (wchar_t *)malloc(n * sizeof(wchar_t)) : NULL;
++   if (w)
++      MultiByteToWideChar(CP_UTF8, 0, utf8, -1, w, n);
++   return w;
++}
++
++/* environment variable as UTF-8 (user names need not be ASCII); NULL when unset or empty */
++static char *
++env_utf8(void *mem_ctx, const wchar_t *name)
++{
++   wchar_t value[1024];
++   DWORD len = GetEnvironmentVariableW(name, value, ARRAY_SIZE(value));
++   if (len == 0 || len >= ARRAY_SIZE(value))
++      return NULL;
++   int n = WideCharToMultiByte(CP_UTF8, 0, value, -1, NULL, 0, NULL, NULL);
++   char *out = n > 0 ? (char *)ralloc_size(mem_ctx, n) : NULL;
++   if (out)
++      WideCharToMultiByte(CP_UTF8, 0, value, -1, out, n, NULL, NULL);
++   return out;
++}
++
++static bool
++make_dir(const char *path)
++{
++   wchar_t *w = to_wide(path);
++   bool ok = w && (CreateDirectoryW(w, NULL) || GetLastError() == ERROR_ALREADY_EXISTS);
++   free(w);
++   return ok;
++}
++
++/* create every missing level of an absolute or relative path */
++static bool
++make_dirs(char *path)
++{
++   for (char *p = path + 1; *p; p++) {
++      if ((*p == '/' || *p == '\\') && p[-1] != ':') {
++         char c = *p;
++         *p = '\0';
++         make_dir(path);
++         *p = c;
++      }
++   }
++   return make_dir(path);
++}
++
++char *
++disk_cache_generate_cache_dir(void *mem_ctx, const char *gpu_name,
++                              const char *driver_id,
++                              const char *cache_dir_name_custom,
++                              enum disk_cache_type cache_type,
++                              bool mkdir)
++{
++   const char *name = cache_dir_name_custom ? cache_dir_name_custom : CACHE_DIR_NAME;
++   char *base = env_utf8(mem_ctx, L"MESA_SHADER_CACHE_DIR");
++   if (!base)
++      base = env_utf8(mem_ctx, L"LOCALAPPDATA");
++   if (!base)
++      return NULL;
++   char *path = ralloc_asprintf(mem_ctx, "%s/%s", base, name);
++   if (!path || (mkdir && !make_dirs(path)))
++      return NULL;
++   return path;
++}
++
++bool
++disk_cache_enabled(void)
++{
++   return !debug_get_bool_option("MESA_SHADER_CACHE_DISABLE", false) &&
++          !debug_get_bool_option("MESA_GLSL_DISABLE_IO_OPT", false);
++}
++
++/* Walk one "xx" sub directory: total size of its entries and, optionally, its least recently used file. */
++static uint64_t
++scan_subdir(const char *dir, char *oldest, size_t oldest_len, uint64_t *oldest_size)
++{
++   char pattern[1024];
++   snprintf(pattern, sizeof(pattern), "%s/*", dir);
++   wchar_t *wpat = to_wide(pattern);
++   if (!wpat)
++      return 0;
++   WIN32_FIND_DATAW fd;
++   HANDLE h = FindFirstFileW(wpat, &fd);
++   free(wpat);
++   if (h == INVALID_HANDLE_VALUE)
++      return 0;
++   uint64_t total = 0;
++   FILETIME best = { 0xffffffff, 0x7fffffff };
++   do {
++      if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
++         continue;
++      uint64_t size = ((uint64_t)fd.nFileSizeHigh << 32) | fd.nFileSizeLow;
++      total += size;
++      if (oldest && CompareFileTime(&fd.ftLastWriteTime, &best) < 0) {
++         char file[256];
++         if (WideCharToMultiByte(CP_UTF8, 0, fd.cFileName, -1, file, sizeof(file), NULL, NULL)) {
++            best = fd.ftLastWriteTime;
++            snprintf(oldest, oldest_len, "%s/%s", dir, file);
++            *oldest_size = size;
++         }
++      }
++   } while (FindNextFileW(h, &fd));
++   FindClose(h);
++   return total;
++}
++
++bool
++disk_cache_mmap_cache_index(void *mem_ctx, struct disk_cache *cache, char *path)
++{
++   size_t size = sizeof(*cache->size) + CACHE_INDEX_MAX_KEYS * CACHE_KEY_SIZE;
++   cache->index_mmap = (uint8_t *)calloc(1, size);
++   if (!cache->index_mmap)
++      return false;
++   cache->index_mmap_size = size;
++   cache->size = (p_atomic_uint64_t *)cache->index_mmap;
++   cache->stored_keys = cache->index_mmap + sizeof(uint64_t);
++
++   uint64_t total = 0;
++   for (unsigned i = 0; i < 256; i++) {
++      char dir[1024];
++      snprintf(dir, sizeof(dir), "%s/%02x", cache->path, i);
++      total += scan_subdir(dir, NULL, 0, NULL);
++   }
++   p_atomic_add(&cache->size->value, total);
++   return true;
++}
++
++void
++disk_cache_destroy_mmap(struct disk_cache *cache)
++{
++   free(cache->index_mmap);
++}
++
++char *
++disk_cache_get_cache_filename(struct disk_cache *cache, const cache_key key)
++{
++   char buf[41], filename[1400];
++
++   if (cache->path_init_failed)
++      return NULL;
++
++   _mesa_sha1_format(buf, key);
++   int n = snprintf(filename, sizeof(filename), "%s/%c%c/%s", cache->path, buf[0], buf[1], buf + 2);
++   return n > 0 && n < (int)sizeof(filename) ? _strdup(filename) : NULL;
++}
++
++static void
++remove_file(struct disk_cache *cache, const char *filename, uint64_t size)
++{
++   wchar_t *w = to_wide(filename);
++   if (w && DeleteFileW(w) && size) {
++      uint64_t now = p_atomic_read(&cache->size->value);
++      p_atomic_add(&cache->size->value, -(int64_t)MIN2(size, now));
++   }
++   free(w);
++}
++
++/* least recently used file of the first non empty sub directory, starting at a random one */
++void
++disk_cache_evict_lru_item(struct disk_cache *cache)
++{
++   unsigned start = rand_xorshift128plus(cache->seed_xorshift128plus) & 0xff;
++   for (unsigned i = 0; i < 256; i++) {
++      char dir[1024], oldest[1400] = "";
++      uint64_t oldest_size = 0;
++      snprintf(dir, sizeof(dir), "%s/%02x", cache->path, (start + i) & 0xff);
++      scan_subdir(dir, oldest, sizeof(oldest), &oldest_size);
++      if (oldest[0]) {
++         remove_file(cache, oldest, oldest_size);
++         return;
++      }
++   }
++}
++
++void
++disk_cache_evict_item(struct disk_cache *cache, char *filename)
++{
++   wchar_t *w = to_wide(filename);
++   WIN32_FILE_ATTRIBUTE_DATA info;
++   uint64_t size = 0;
++   if (w && GetFileAttributesExW(w, GetFileExInfoStandard, &info))
++      size = ((uint64_t)info.nFileSizeHigh << 32) | info.nFileSizeLow;
++   free(w);
++   remove_file(cache, filename, size);
++   free(filename);
++}
++
++void *
++disk_cache_load_item(struct disk_cache *cache, char *filename, size_t *size)
++{
++   uint8_t *data = NULL;
++   void *result = NULL;
++   wchar_t *w = to_wide(filename);
++   HANDLE h = INVALID_HANDLE_VALUE;
++   if (!w)
++      goto out;
++   h = CreateFileW(w, GENERIC_READ | FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL,
++                   OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
++   if (h == INVALID_HANDLE_VALUE)
++      goto out;
++   LARGE_INTEGER len;
++   if (!GetFileSizeEx(h, &len) || len.QuadPart <= 0 || len.QuadPart > (1 << 29))
++      goto out;
++   data = (uint8_t *)malloc((size_t)len.QuadPart);
++   DWORD got = 0;
++   if (!data || !ReadFile(h, data, (DWORD)len.QuadPart, &got, NULL) || got != (DWORD)len.QuadPart)
++      goto out;
++   result = parse_and_validate_cache_item(cache, data, got, size);
++   if (result) {                       /* recently used: keep it away from eviction */
++      FILETIME now;
++      GetSystemTimeAsFileTime(&now);
++      SetFileTime(h, NULL, NULL, &now);
++   }
++out:
++   if (h != INVALID_HANDLE_VALUE)
++      CloseHandle(h);
++   free(data);
++   free(w);
++   free(filename);
++   return result;
++}
++
++void
++disk_cache_write_item_to_disk(struct disk_cache_put_job *dc_job, char *filename)
++{
++   struct blob cache_blob;
++   blob_init(&cache_blob);
++
++   char *tmp = NULL;
++   wchar_t *wfinal = NULL, *wtmp = NULL;
++
++   /* make the "xx" directory */
++   char *slash = strrchr(filename, '/');
++   if (!slash)
++      goto out;
++   *slash = '\0';
++   make_dir(filename);
++   *slash = '/';
++
++   if (!create_cache_item_header_and_blob(dc_job, &cache_blob))
++      goto out;
++   char tmpname[1500];
++   snprintf(tmpname, sizeof(tmpname), "%s.tmp%lu_%lu", filename, GetCurrentProcessId(), GetCurrentThreadId());
++   tmp = _strdup(tmpname);
++   if (!tmp)
++      goto out;
++   wfinal = to_wide(filename);
++   wtmp = to_wide(tmp);
++   if (!wfinal || !wtmp || GetFileAttributesW(wfinal) != INVALID_FILE_ATTRIBUTES)
++      goto out;                                        /* already stored */
++
++   HANDLE h = CreateFileW(wtmp, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
++   if (h == INVALID_HANDLE_VALUE)
++      goto out;
++   DWORD written = 0;
++   bool ok = WriteFile(h, cache_blob.data, (DWORD)cache_blob.size, &written, NULL) &&
++             written == cache_blob.size;
++   CloseHandle(h);
++   if (ok && MoveFileExW(wtmp, wfinal, MOVEFILE_REPLACE_EXISTING))
++      p_atomic_add(&dc_job->cache->size->value, cache_blob.size);
++   else
++      DeleteFileW(wtmp);
++
++out:
++   free(wfinal);
++   free(wtmp);
++   free(tmp);
++   blob_finish(&cache_blob);
++}
++
++/* single-file (foz) and database layouts are not used on Windows */
++void *
++disk_cache_load_item_foz(struct disk_cache *cache, const cache_key key, size_t *size)
++{
++   return NULL;
++}
++
++bool
++disk_cache_write_item_to_disk_foz(struct disk_cache_put_job *dc_job)
++{
++   return false;
++}
++
++bool
++disk_cache_load_cache_index_foz(void *mem_ctx, struct disk_cache *cache)
++{
++   return false;
++}
++
++void
++disk_cache_touch_cache_user_marker(char *path)
++{
++}
++
++void *
++disk_cache_db_load_item(struct disk_cache *cache, const cache_key key, size_t *size)
++{
++   return NULL;
++}
++
++bool
++disk_cache_db_write_item_to_disk(struct disk_cache_put_job *dc_job)
++{
++   return false;
++}
++
++bool
++disk_cache_db_load_cache_index(void *mem_ctx, struct disk_cache *cache)
++{
++   return false;
++}
++
++void
++disk_cache_delete_old_cache(void)
++{
++}
+ 
+ #else
+ 
+@@ -547,88 +1047,6 @@
+       p_atomic_add(&cache->size->value, - (uint64_t)sb.st_blocks * 512);
+ }
+ 
+-static void *
+-parse_and_validate_cache_item(struct disk_cache *cache, void *cache_item,
+-                              size_t cache_item_size, size_t *size)
+-{
+-   uint8_t *uncompressed_data = NULL;
+-
+-   struct blob_reader ci_blob_reader;
+-   blob_reader_init(&ci_blob_reader, cache_item, cache_item_size);
+-
+-   size_t header_size = cache->driver_keys_blob_size;
+-   const void *keys_blob = blob_read_bytes(&ci_blob_reader, header_size);
+-   if (ci_blob_reader.overrun)
+-      goto fail;
+-
+-   /* Check for extremely unlikely hash collisions */
+-   if (memcmp(cache->driver_keys_blob, keys_blob, header_size) != 0) {
+-      assert(!"Mesa cache keys mismatch!");
+-      goto fail;
+-   }
+-
+-   uint32_t md_type = blob_read_uint32(&ci_blob_reader);
+-   if (ci_blob_reader.overrun)
+-      goto fail;
+-
+-   if (md_type == CACHE_ITEM_TYPE_GLSL) {
+-      uint32_t num_keys = blob_read_uint32(&ci_blob_reader);
+-      if (ci_blob_reader.overrun)
+-         goto fail;
+-
+-      /* The cache item metadata is currently just used for distributing
+-       * precompiled shaders, they are not used by Mesa so just skip them for
+-       * now.
+-       * TODO: pass the metadata back to the caller and do some basic
+-       * validation.
+-       */
+-      const void UNUSED *metadata =
+-         blob_read_bytes(&ci_blob_reader, num_keys * sizeof(cache_key));
+-      if (ci_blob_reader.overrun)
+-         goto fail;
+-   }
+-
+-   /* Load the CRC that was created when the file was written. */
+-   struct cache_entry_file_data *cf_data =
+-      (struct cache_entry_file_data *)
+-         blob_read_bytes(&ci_blob_reader, sizeof(struct cache_entry_file_data));
+-   if (ci_blob_reader.overrun)
+-      goto fail;
+-
+-   size_t cache_data_size = ci_blob_reader.end - ci_blob_reader.current;
+-   const uint8_t *data = (uint8_t *) blob_read_bytes(&ci_blob_reader, cache_data_size);
+-
+-   /* Check the data for corruption */
+-   if (cf_data->crc32 != util_hash_crc32(data, cache_data_size))
+-      goto fail;
+-
+-   /* Uncompress the cache data */
+-   uncompressed_data = malloc(cf_data->uncompressed_size);
+-   if (!uncompressed_data)
+-      goto fail;
+-
+-   if (cache->compression_disabled) {
+-      if (cf_data->uncompressed_size != cache_data_size)
+-         goto fail;
+-
+-      memcpy(uncompressed_data, data, cache_data_size);
+-   } else {
+-      if (!util_compress_inflate(data, cache_data_size, uncompressed_data,
+-                                 cf_data->uncompressed_size))
+-         goto fail;
+-   }
+-
+-   if (size)
+-      *size = cf_data->uncompressed_size;
+-
+-   return uncompressed_data;
+-
+- fail:
+-   if (uncompressed_data)
+-      free(uncompressed_data);
+-
+-   return NULL;
+-}
+ 
+ void *
+ disk_cache_load_item(struct disk_cache *cache, char *filename, size_t *size)
+@@ -695,81 +1113,6 @@
+    return filename;
+ }
+ 
+-static bool
+-create_cache_item_header_and_blob(struct disk_cache_put_job *dc_job,
+-                                  struct blob *cache_blob)
+-{
+-
+-   /* Compress the cache item data */
+-   size_t max_buf = util_compress_max_compressed_len(dc_job->size);
+-   size_t compressed_size;
+-   void *compressed_data;
+-
+-   if (dc_job->cache->compression_disabled) {
+-      compressed_size = dc_job->size;
+-      compressed_data = dc_job->data;
+-   } else {
+-      compressed_data = malloc(max_buf);
+-      if (compressed_data == NULL)
+-         return false;
+-      compressed_size =
+-         util_compress_deflate(dc_job->data, dc_job->size,
+-                              compressed_data, max_buf);
+-      if (compressed_size == 0)
+-         goto fail;
+-   }
+-
+-   /* Copy the driver_keys_blob, this can be used find information about the
+-    * mesa version that produced the entry or deal with hash collisions,
+-    * should that ever become a real problem.
+-    */
+-   if (!blob_write_bytes(cache_blob, dc_job->cache->driver_keys_blob,
+-                         dc_job->cache->driver_keys_blob_size))
+-      goto fail;
+-
+-   /* Write the cache item metadata. This data can be used to deal with
+-    * hash collisions, as well as providing useful information to 3rd party
+-    * tools reading the cache files.
+-    */
+-   if (!blob_write_uint32(cache_blob, dc_job->cache_item_metadata.type))
+-      goto fail;
+-
+-   if (dc_job->cache_item_metadata.type == CACHE_ITEM_TYPE_GLSL) {
+-      if (!blob_write_uint32(cache_blob, dc_job->cache_item_metadata.num_keys))
+-         goto fail;
+-
+-      size_t metadata_keys_size =
+-         dc_job->cache_item_metadata.num_keys * sizeof(cache_key);
+-      if (!blob_write_bytes(cache_blob, dc_job->cache_item_metadata.keys[0],
+-                            metadata_keys_size))
+-         goto fail;
+-   }
+-
+-   /* Create CRC of the compressed data. We will read this when restoring the
+-    * cache and use it to check for corruption.
+-    */
+-   struct cache_entry_file_data cf_data;
+-   cf_data.crc32 = util_hash_crc32(compressed_data, compressed_size);
+-   cf_data.uncompressed_size = dc_job->size;
+-
+-   if (!blob_write_bytes(cache_blob, &cf_data, sizeof(cf_data)))
+-      goto fail;
+-
+-   /* Finally copy the compressed cache blob */
+-   if (!blob_write_bytes(cache_blob, compressed_data, compressed_size))
+-      goto fail;
+-
+-   if (!dc_job->cache->compression_disabled)
+-      free(compressed_data);
+-
+-   return true;
+-
+- fail:
+-   if (!dc_job->cache->compression_disabled)
+-      free(compressed_data);
+-
+-   return false;
+-}
+ 
+ void
+ disk_cache_write_item_to_disk(struct disk_cache_put_job *dc_job,
+diff -ru orig/src/util/disk_cache_os.h mesa-25.2.8/src/util/disk_cache_os.h
+--- orig/src/util/disk_cache_os.h	2026-12-29 16:42:04.128698724 +0000
++++ mesa-25.2.8/src/util/disk_cache_os.h	2026-12-29 16:42:04.422519238 +0000
+@@ -26,12 +26,6 @@
+ 
+ #include "util/u_queue.h"
+ 
+-#if DETECT_OS_WINDOWS
+-
+-/* TODO: implement disk cache support on windows */
+-
+-#else
+-
+ #include "util/fossilize_db.h"
+ #include "util/mesa_cache_db.h"
+ #include "util/mesa_cache_db_multipart.h"
+@@ -190,6 +184,6 @@
+ }
+ #endif
+ 
+-#endif
++
+ 
+ #endif /* DISK_CACHE_OS_H */
+Only in mesa-25.2.8/src/util/format: __pycache__
+Only in mesa-25.2.8/src/util/perf: __pycache__
+Only in mesa-25.2.8/subprojects: .wraplock
+Only in mesa-25.2.8/subprojects: DirectX-Headers-1.0

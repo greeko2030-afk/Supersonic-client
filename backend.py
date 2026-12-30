@@ -1,4 +1,5 @@
 """Supersonic Client - backend: config, Modrinth / CurseForge APIs, instances, launching, agent."""
+import filecmp
 import hashlib
 import json
 import os
@@ -66,7 +67,7 @@ DEFAULTS = {
     "renderer": "Vulkan (Zink)" if sys.platform.startswith("linux") else "OpenGL", "vulkan_mod_repo": "sabikmahmud772-max/supersonic-vulkan-mod",
     # Vulkan profile: "Auto (safe)" skips renderer-replacing mods (Sodium/Iris...), "Off (load all)" skips nothing
     "vulkan_skip_mods": "Auto (safe)", "vulkan_gl_translation": False, "zink_capture_spirv": False,
-    "auto_update": True, "window_fx": True, "update_repo": "", "shared_library": True,
+    "auto_update": True, "window_fx": True, "d3d12_glthread": False, "update_repo": "", "shared_library": True,
     "keep_launcher_open": True, "check_updates": True, "download_updates": True,
     "beta_updates": False, "analytics": False, "crash_reports": True, "download_limit": "Unlimited",
     "max_connections": 16, "verify_downloads": True, "delete_temp": "Always", "cloud_sync": True,
@@ -1486,7 +1487,8 @@ def detect_renderer(text):
     m = re.search(r"OpenGL Renderer: (.+)", text or "")
     if m:
         name = m.group(1).strip()
-        return ("zink" if "zink" in name.lower() else "opengl"), name
+        low = name.lower()
+        return ("zink" if "zink" in low else "d3d12" if "d3d12" in low else "opengl"), name
     m = re.search(r"Renderer: (Vulkan[^\r\n]*)", text or "")
     if m:
         return "vulkan", m.group(1).strip()
@@ -1499,6 +1501,17 @@ def renderer_report(expected, text):
     if kind is None:
         return None
     exp = str(expected or "OpenGL").lower()
+    if kind == "d3d12":                                        # Mesa names the GPU it renders on: "D3D12 (NVIDIA ...)"
+        gpu = re.sub(r"^D3D12 \((.*)\)$", r"\1", name)
+        if re.search(r"basic render|warp|software", gpu, re.I):
+            return (f"Direct3D 12 runs on the SOFTWARE renderer ({gpu}): very slow. "
+                    "Update the GPU driver or pick OpenGL", False)
+        if exp.startswith(("opengl", "vulkan")):
+            return f"Rendering: Direct3D 12 on {gpu}, but {expected} was chosen", False
+        return f"Rendering: Direct3D 12 (Mesa) on {gpu}", True
+    if exp.startswith("direct3d"):
+        return ("Direct3D 12 is NOT active: the game runs on OpenGL "
+                f"({name}). Check Settings > Translation, the engine files and the GPU driver"), False
     if "zink" in exp:
         if kind == "zink":
             return f"Rendering: Vulkan via Zink ({name})", True
@@ -2571,7 +2584,7 @@ class Translation:
             for src_dir in self._engine_sources():
                 src, dst = src_dir / name, eng / name
                 if src.is_file() and src.stat().st_size > 0:            # first source that has the file wins
-                    if not (dst.is_file() and dst.stat().st_size == src.stat().st_size):
+                    if not (dst.is_file() and filecmp.cmp(src, dst, shallow=False)):   # same size is not enough
                         shutil.copyfile(src, dst)
                     break
         if not self.engine_missing():
@@ -2786,6 +2799,7 @@ class Translation:
             return None
         env = {
             "GALLIUM_DRIVER": "d3d12",
+            **({"mesa_glthread": "true"} if self.cfg.get("d3d12_glthread") else {}),   # GL driver on its own thread
             "MESA_SHADER_CACHE_DIR": str(self.cache_dir),
             "MESA_GLSL_CACHE_DIR": str(self.cache_dir),
             "MESA_SHADER_CACHE_MAX_SIZE": "1G",
@@ -3304,11 +3318,11 @@ class Launcher:
             status(f"Switching Fabric Loader to {picked} (required by your mods)...")
             if self.on_instance_changed:
                 self.on_instance_changed(inst)
-        try:                                                   # supported versions get the Supersonic D3D12 mod
-            if False and D3D12Mod(self.cfg).ensure(inst, status) == "installed":
-                status("Supersonic D3D12 mod installed")
-        except Exception as exc:                               # noqa: BLE001 - never block the game for this
-            self.translation.tlog(f"D3D12 mod: {exc}")
+        for old in inst.mods_dir.glob(D3D12_PREFIX + "*.jar"):   # the D3D12 mod is not used any more: remove it
+            try:
+                old.unlink()
+            except OSError:
+                pass
         version_id = self.prepare(inst, status, progress)      # instant when already installed
         vulkan = None
         try:                                                   # Renderer = Vulkan -> separate game folder (own mods/)
