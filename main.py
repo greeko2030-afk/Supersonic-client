@@ -19,6 +19,8 @@ import ai_agent as AI
 import backend as B
 import content as C
 import installed as I
+import hydrogen as H
+import ui_anim as UA
 import sys
 import intro
 import library as L
@@ -800,8 +802,8 @@ class DashboardPage(Page):
         title.configure(font=F(36, "bold", True))
         title.place(x=28, y=22)
         label(hero, "Hyper optimized. Ultra fast. Future ready.", 16, color=TXT).place(x=30, y=82)
-        logo = label(hero, "", image=ctk.CTkImage(make_logo(512), size=(250, 250)), fg_color=CARD)
-        logo.place(relx=.64, rely=.5, anchor="center")
+        logo = label(hero, "", image=ctk.CTkImage(make_logo(256), size=(80, 80)), fg_color=CARD)
+        UA.floating(logo, .565, .47, amp=5)
         chips = ctk.CTkFrame(hero, fg_color="transparent")
         chips.place(x=28, y=150)
         self.chips = {}
@@ -1018,9 +1020,9 @@ class DashboardPage(Page):
 
     # -- behaviour --
     def on_show(self):
-        self.inst_labels = {f"{i.name} ({i.mc})": i.name for i in self.app.mgr.items}
+        self.inst_labels = {i.name: i.name for i in self.app.mgr.items}
         self.inst_menu.configure(values=list(self.inst_labels))
-        self.inst_var.set(f"{self.app.inst.name} ({self.app.inst.mc})")
+        self.inst_var.set(self.app.inst.name)
         self.refresh_chips()
         self.refresh_addons()
         self.refresh_mod_tiles()
@@ -1992,6 +1994,8 @@ class SettingsPage(Page):
                 ("Graphics API", "Translate once, then use the cache.", "menu", "graphics_api",
                  B.graphics_options(sys.platform.startswith("win"), B.vulkan_supported()), dict(after=self.graphics_changed, width=160)),
                 ("D3D12: Multi-threaded GL", "Experimental: may raise FPS. Turn off if the game crashes or glitches.", "switch", "d3d12_glthread", None, {}),
+                ("Hydrogen", "OpenGL layer (Windows). Pick it in Graphics API; updates itself before the game starts.", "button", "Get / Update",
+                 lambda: self.app.fetch_hydrogen(), {}),
                 ("Window Animations", "Magic lamp when the launcher hides for the game, shatter when it closes.", "switch", "window_fx", None, {}),
                 ("Vulkan: Skip Renderer Mods", "Auto = skip Sodium/Iris-type mods (safe). Off = load every mod (experimental, game may not start).", "menu", "vulkan_skip_mods",
                  ["Auto (safe)", "Off (load all)"], {}),
@@ -2080,7 +2084,11 @@ class SettingsPage(Page):
         r.pack(fill="x", padx=16, pady=6)
         left = ctk.CTkFrame(r, fg_color="transparent")
         left.pack(side="left", fill="x", expand=True)
-        label(left, title, 12, "bold", anchor="w").pack(anchor="w")
+        head = label(left, title, 12, "bold", anchor="w")
+        head.pack(anchor="w")
+        if title == "Hydrogen":
+            head.configure(font=ctk.CTkFont(family=UA.script_family(self), size=17, weight="bold"))
+            UA.shimmer(head)
         label(left, desc, 10, color=MUTED, anchor="w", justify="left", wraplength=150).pack(anchor="w")
         if kind == "menu":
             show, conv = opts.get("show", str), opts.get("conv", str)
@@ -2238,7 +2246,7 @@ class SettingsPage(Page):
         about = card(side, width=300)
         about.pack(fill="x")
         label(about, "ABOUT", 12, "bold").pack(anchor="w", padx=14, pady=(12, 4))
-        label(about, f"Supersonic Client v{VERSION}", 13, "bold").pack(anchor="w", padx=14)
+        label(about, "Supersonic Client", 13, "bold").pack(anchor="w", padx=14)
         label(about, "The next generation Minecraft launcher.", 11, color=MUTED).pack(anchor="w", padx=14, pady=(0, 70))
         label(about, "", image=ctk.CTkImage(make_logo(256), size=(120, 120))).place(relx=1, x=-14, rely=1, y=-6, anchor="se")
 
@@ -3039,9 +3047,12 @@ class App(ctk.CTk):
         name = label(top, "SUPERSONIC", 22, "bold")
         name.configure(font=F(22, "bold", True))
         name.pack(side="left")
-        label(top, f"  v{VERSION}", 12, color=MUTED).pack(side="left", pady=(6, 0))
+        script = label(top, "  Supersonic Client", 15)
+        script.configure(font=ctk.CTkFont(family=UA.script_family(self), size=17, weight="bold"))
+        script.pack(side="left")
+        UA.shimmer(script)
         label(brand, "C  L  I  E  N  T", 9, color=MUTED, anchor="w").pack(anchor="w")
-        banner = label(bar, "", image=banner_img(640, 46))
+        banner = label(bar, "", image=banner_img(430, 46))
         banner.place(relx=.5, rely=.5, anchor="center")
         tag = "THE  NEXT  GENERATION  MINECRAFT  LAUNCHER"
         label(bar, " ".join(tag), 11, "bold", CYAN, fg_color="#08162F").place(relx=.5, rely=.46, anchor="center")
@@ -3067,14 +3078,10 @@ class App(ctk.CTk):
         bottom.pack(side="bottom", fill="x", padx=14, pady=14)
         acc = card(bottom, corner_radius=10)
         acc.pack(fill="x")
-        self.avatar = label(acc, "👤", 22, width=44, height=44, fg_color=CARD2, corner_radius=22)
-        self.avatar.pack(side="left", padx=10, pady=10)
-        t = ctk.CTkFrame(acc, fg_color="transparent")
-        t.pack(side="left")
-        self.acc_name = label(t, "", 13, "bold", anchor="w")
-        self.acc_name.pack(anchor="w")
-        label(t, "♛ Premium", 11, "bold", AMBER, anchor="w").pack(anchor="w")
-        for w in (acc, self.avatar, t, self.acc_name):
+        self.acc_name = label(acc, "", 15, "bold", anchor="w")
+        self.acc_name.pack(fill="x", padx=14, pady=14)
+        UA.shimmer(self.acc_name)
+        for w in (acc, self.acc_name):
             w.bind("<Button-1>", lambda e: self.edit_username())
         self.update_account()
         foot = ctk.CTkFrame(bottom, fg_color="transparent")
@@ -3086,12 +3093,13 @@ class App(ctk.CTk):
                                        ("GitHub", "github_url", "github", MUTED)):
             ctk.CTkButton(foot, text=f"  {text}", image=icon_img(icon, 18, color), compound="left", anchor="w", width=120,
                           height=26, fg_color="transparent", hover=False, text_color=color if icon == "discord" else MUTED,
-                          font=F(12), command=lambda k=key: webbrowser.open(self.cfg.get(k))).pack(anchor="w")
+                          font=F(12), command=lambda k=key: webbrowser.open(
+                              {"website_url": "https://supersonic-client.netlify.app",
+                               "github_url": "https://github.com/greeko2030-afk/Supersonic-client"}.get(k) or self.cfg.get(k))).pack(anchor="w")
 
     def update_account(self):
         name = self.cfg.get("username")
         self.acc_name.configure(text=name)
-        self.images.load(f"https://mc-heads.net/avatar/{name}/64", (44, 44), self.avatar, radius=22)
 
     def ensure_username(self, done):
         """First start (or no valid name yet): the animated username screen, then `done`."""
@@ -3195,7 +3203,7 @@ class App(ctk.CTk):
         self.warm_instance()
         self.after(300, self.sync_custom_mods)           # check the mods repo for new / updated mods
         self.after(2500, self.share_files)               # link duplicate mods / packs to the shared library
-        self.after(5000, self.check_for_update)          # newer GitHub release? (Linux)
+        self.after(300, self.watch_updates)          # newer GitHub release? (Linux)
         self.after(900, self.warm_translation)           # fill the translation folder (engine DLLs, shadow JRE)
 
     def warm_translation(self):
@@ -3560,10 +3568,25 @@ class App(ctk.CTk):
                 self.log(f"Shared library: {L.fmt_size(saved)} saved by file links")
         self.bg(work)
 
+    def fetch_hydrogen(self):
+        if not sys.platform.startswith("win"):
+            self.toast("Hydrogen is for Windows", AMBER)
+            return
+
+        def work():
+            path = H.ensure(B.HYDROGEN_DIR, self.log)
+            self.ui(self.toast, f"Hydrogen {path.parent.name} is ready" if path else "Hydrogen could not be downloaded",
+                    GREEN if path else RED)
+        self.bg(work)
+
     def show_library_savings(self):
         self.bg(lambda: self.ui(self.toast, f"Shared library: file links save {L.fmt_size(L.savings())} of disk space", GREEN))
 
     # -- auto update (Linux: AppImage / deb / rpm from GitHub releases) -----------
+    def watch_updates(self):
+        self.check_for_update()
+        self.after(600_000, self.watch_updates)
+
     def check_for_update(self, manual=False):
         kind = U.install_kind()
         if kind is None:

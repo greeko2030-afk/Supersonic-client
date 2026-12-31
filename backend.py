@@ -2142,6 +2142,7 @@ TRANSLATION_STATE = APP_DIR / "translation.json"
 ENGINE_REQUIRED = ("opengl32.dll", "libgallium_wgl.dll")        # without these Mesa cannot start
 ENGINE_FILES = ENGINE_REQUIRED + ("dxil.dll", "libglapi.dll", "libEGL.dll", "libGLESv1_CM.dll", "libGLESv2.dll")
 TRANSLATION_MODES = ("Auto", "OpenGL", "D3D12")
+HYDROGEN_DIR = Path.home() / ".supersonic" / "hydrogen"
 
 
 def vulkan_supported():
@@ -2159,12 +2160,14 @@ def vulkan_supported():
 
 def graphics_options(windows, vulkan):
     if windows:
-        return ["Auto", "OpenGL", "Direct3D 12"] + (["Vulkan"] if vulkan else [])
+        return ["Auto", "OpenGL", "Direct3D 12", "Hydrogen"] + (["Vulkan"] if vulkan else [])
     return ["OpenGL"] + (["Vulkan (Zink)", "Vulkan (VulkanMod)"] if vulkan else [])
 
 
 def graphics_current(renderer, translation, windows):
     renderer = str(renderer or "OpenGL")
+    if windows and renderer == "Hydrogen":
+        return "Hydrogen"
     if renderer.startswith("Vulkan"):
         return "Vulkan" if windows else renderer
     if not windows:
@@ -2174,6 +2177,8 @@ def graphics_current(renderer, translation, windows):
 
 def graphics_apply(choice):
     """Menu choice -> (renderer, translation_mode)."""
+    if choice == "Hydrogen":
+        return "Hydrogen", "OpenGL"
     if choice.startswith("Vulkan"):
         return ("Vulkan (VulkanMod)" if choice == "Vulkan" else choice), "OpenGL"
     return "OpenGL", {"Direct3D 12": "D3D12", "OpenGL": "OpenGL"}.get(choice, "Auto")
@@ -2767,6 +2772,9 @@ class Translation:
         if mode == "OpenGL":
             self.last_note = "OpenGL selected"
             return None
+        if mode == "Auto":                                  # the native driver is several times faster than D3D12
+            self.last_note = "Auto: native OpenGL (fastest)"
+            return None
         state = self._state()
         if mode == "Auto" and state.get("auto_off") and state.get("sig") == self.engine_signature():
             self.last_note = "D3D12 crashed earlier - Auto switched to OpenGL (choose D3D12 to retry)"
@@ -3131,6 +3139,18 @@ class Launcher:
             pass
         return 17
 
+    def hydrogen_args(self, status=None):
+        """Hydrogen selected: LWJGL takes its OpenGL functions from hydrogen_gl.dll."""
+        if self.cfg.get("renderer") != "Hydrogen" or not sys.platform.startswith("win"):
+            return []
+        import hydrogen
+        path = hydrogen.ensure(HYDROGEN_DIR, status or (lambda s: None))
+        if not path:
+            if status:
+                status("Hydrogen is not available - starting with OpenGL")
+            return []
+        return [f"-Dorg.lwjgl.opengl.libname={path}"]
+
     def jvm_args(self, java):
         ram = int(self.cfg.get("ram_mb", 8192))
         mode = self.cfg.get("perf_mode", "")
@@ -3331,7 +3351,7 @@ class Launcher:
             self.translation.tlog(f"vulkan profile: {exc}")
         options = {
             "username": self.cfg.get("username"), "uuid": self.cfg.offline_uuid(), "token": "",
-            "jvmArguments": self.jvm_args(self.java_major(version_id)) + (vulkan[1] if vulkan else []),
+            "jvmArguments": self.jvm_args(self.java_major(version_id)) + (vulkan[1] if vulkan else []) + self.hydrogen_args(status),
             "launcherName": "Supersonic Client", "launcherVersion": "2.7.0",
             "gameDirectory": str(vulkan[0] if vulkan else inst.dir),
         }

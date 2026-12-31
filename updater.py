@@ -6,6 +6,7 @@ import re
 import shutil
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 UPDATE_REPO = "greeko2030-afk/Realphysics"
@@ -74,6 +75,14 @@ def pick_asset(assets, kind, machine=None):
 
 def check(current, kind, http_get, repo=UPDATE_REPO, timeout=15):
     """None when up to date. Otherwise {tag, version, notes, page, asset} (asset None = no file for this install type)."""
+    try:                                                     # quick look: is the newest tag newer at all?
+        import requests
+        loc = requests.head(f"https://github.com/{repo}/releases/latest", allow_redirects=False,
+                            timeout=4).headers.get("Location", "")
+        if "/tag/" in loc and not is_newer(loc.rsplit("/tag/", 1)[1], current):
+            return None
+    except Exception:                                        # noqa: BLE001 - fall through to the full check
+        pass
     r = http_get(f"https://api.github.com/repos/{repo}/releases", timeout=timeout)
     r.raise_for_status()
     best = None
@@ -95,11 +104,32 @@ def download(info, dest_dir, http_get):
     dest_dir.mkdir(parents=True, exist_ok=True)
     dest = dest_dir / asset["name"]
     tmp = dest.with_name(dest.name + ".part")
-    with http_get(asset["browser_download_url"], stream=True, timeout=30) as r:
-        r.raise_for_status()
+    url, size = asset["browser_download_url"], asset.get("size") or 0
+
+    def part(span):                                          # one byte range on its own connection
+        with http_get(url, headers={"Range": f"bytes={span[0]}-{span[1]}"}, stream=True, timeout=30) as r:
+            if r.status_code != 206:
+                raise IOError("no range support")
+            with open(tmp, "r+b") as f:
+                f.seek(span[0])
+                for chunk in r.iter_content(1 << 20):
+                    f.write(chunk)
+                if f.tell() != span[1] + 1:
+                    raise IOError("short range")
+    try:
+        if size < 4 << 20:
+            raise IOError("small file")
         with open(tmp, "wb") as f:
-            for chunk in r.iter_content(1 << 18):
-                f.write(chunk)
+            f.truncate(size)
+        step = size // 8 + 1
+        with ThreadPoolExecutor(8) as pool:
+            list(pool.map(part, [(i, min(i + step, size) - 1) for i in range(0, size, step)]))
+    except Exception:                                        # noqa: BLE001 - plain single download
+        with http_get(url, stream=True, timeout=30) as r:
+            r.raise_for_status()
+            with open(tmp, "wb") as f:
+                for chunk in r.iter_content(1 << 20):
+                    f.write(chunk)
     if asset.get("size") and tmp.stat().st_size != asset["size"]:
         tmp.unlink(missing_ok=True)
         raise IOError("Update download is incomplete")

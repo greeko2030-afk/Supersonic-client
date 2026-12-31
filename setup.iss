@@ -4,14 +4,14 @@
 #define MyAppName "Supersonic-Client"
 #define MyAppVersion "2.5.0"
 #define MyAppPublisher "GreekoASC"
-#define MyAppURL "https://Supersonic-Client--Greeko2030.replit.app"
+#define MyAppURL "https://supersonic-client.netlify.app"
 #define MyAppExeName "SupersonicClient.exe"
 
 [Setup]
 ; App Information
 AppId={{8A2B6F9E-3D4C-41A5-B890-ABCDEF123456}
 AppName={#MyAppName}
-AppVersion={#MyAppVersion}
+AppVerName={#MyAppName}
 AppPublisher={#MyAppPublisher}
 AppPublisherURL={#MyAppURL}
 AppSupportURL={#MyAppURL}
